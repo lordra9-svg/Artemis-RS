@@ -1,0 +1,9 @@
+# Review every pull request targeting main, including incremental reviews
+# after each push. Drafts stay unreviewed until marked ready.
+reviews:
+  auto_review:
+    enabled: true
+    auto_incremental_review: true
+    drafts: false
+    base_branches:
+      - main
