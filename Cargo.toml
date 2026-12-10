@@ -52,7 +52,7 @@ socket2 = "0.6"    # socket options std lacks: a large SO_RCVBUF on the media so
 rusty_alloc-api = "2.6.0"
 rusty_alloc = "2.6.0"
 # test support
-toml = "0.8"
+toml = "1.1"
 serde = { version = "1", features = ["derive"] }
 # render layer (permissive: wgpu/winit are MIT/Apache-2.0). docs/04.
 wgpu = "30"
