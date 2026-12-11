@@ -44,7 +44,7 @@ pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 /// AES-128 **ECB** encrypt. Input is zero-padded up to a block boundary; the
 /// GameStream blobs we encrypt are already block multiples (16 or 32 bytes).
 pub fn aes_ecb_encrypt(key: &[u8; 16], data: &[u8]) -> Vec<u8> {
-    let cipher = Aes128::new_from_slice(key).expect("AES-128 key is 16 bytes");
+    let cipher = Aes128::new(&Block::from(*key));
     let mut out = Vec::with_capacity(data.len().div_ceil(16) * 16);
     for chunk in data.chunks(16) {
         let mut block = Block::from([0u8; 16]);
@@ -57,7 +57,7 @@ pub fn aes_ecb_encrypt(key: &[u8; 16], data: &[u8]) -> Vec<u8> {
 
 /// AES-128 **ECB** decrypt. Any trailing partial block is ignored.
 pub fn aes_ecb_decrypt(key: &[u8; 16], data: &[u8]) -> Vec<u8> {
-    let cipher = Aes128::new_from_slice(key).expect("AES-128 key is 16 bytes");
+    let cipher = Aes128::new(&Block::from(*key));
     let mut out = Vec::with_capacity(data.len());
     for chunk in data.chunks(16) {
         if chunk.len() != 16 {
