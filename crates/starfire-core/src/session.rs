@@ -52,7 +52,7 @@ pub fn pair(
     let id = ClientIdentity::generate(device_name)?;
     let (cert, key) = (id.cert_pem.clone(), id.key_pem.clone());
     let mut salt = [0u8; 16];
-    getrandom::getrandom(&mut salt).map_err(|e| crate::Error::Protocol(format!("rng: {e}")))?;
+    getrandom::fill(&mut salt).map_err(|e| crate::Error::Protocol(format!("rng: {e}")))?;
 
     let pairing = PairingClient::new(host, 47989, id);
     let host_pem = pairing.pair(&salt, pin)?; // blocks on the host-side PIN entry
