@@ -10,9 +10,8 @@
 //!     do not "improve" to CBC/GCM; it is what the host expects).
 //!   - `sha256`: the hash used throughout the challenge chain.
 
-use aes::cipher::generic_array::GenericArray;
-use aes::cipher::{BlockDecrypt, BlockEncrypt, KeyInit};
-use aes::Aes128;
+use aes::cipher::{BlockCipherDecrypt, BlockCipherEncrypt, KeyInit};
+use aes::{Aes128, Block};
 use sha2::{Digest, Sha256};
 
 /// Derive the pairing AES-128 key: `SHA-256(salt ‖ pin)` truncated to 16 bytes.
@@ -45,29 +44,29 @@ pub fn sha256(parts: &[&[u8]]) -> [u8; 32] {
 /// AES-128 **ECB** encrypt. Input is zero-padded up to a block boundary; the
 /// GameStream blobs we encrypt are already block multiples (16 or 32 bytes).
 pub fn aes_ecb_encrypt(key: &[u8; 16], data: &[u8]) -> Vec<u8> {
-    let cipher = Aes128::new(GenericArray::from_slice(key));
+    let cipher = Aes128::new(&Block::from(*key));
     let mut out = Vec::with_capacity(data.len().div_ceil(16) * 16);
     for chunk in data.chunks(16) {
-        let mut block = [0u8; 16];
+        let mut block = Block::from([0u8; 16]);
         block[..chunk.len()].copy_from_slice(chunk);
-        let mut ga = GenericArray::clone_from_slice(&block);
-        cipher.encrypt_block(&mut ga);
-        out.extend_from_slice(&ga);
+        cipher.encrypt_block(&mut block);
+        out.extend_from_slice(&block);
     }
     out
 }
 
 /// AES-128 **ECB** decrypt. Any trailing partial block is ignored.
 pub fn aes_ecb_decrypt(key: &[u8; 16], data: &[u8]) -> Vec<u8> {
-    let cipher = Aes128::new(GenericArray::from_slice(key));
+    let cipher = Aes128::new(&Block::from(*key));
     let mut out = Vec::with_capacity(data.len());
     for chunk in data.chunks(16) {
         if chunk.len() != 16 {
             break;
         }
-        let mut ga = GenericArray::clone_from_slice(chunk);
-        cipher.decrypt_block(&mut ga);
-        out.extend_from_slice(&ga);
+        let mut block = Block::from([0u8; 16]);
+        block.copy_from_slice(chunk);
+        cipher.decrypt_block(&mut block);
+        out.extend_from_slice(&block);
     }
     out
 }

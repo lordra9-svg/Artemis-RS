@@ -33,7 +33,7 @@ tracing = "0.1"
 # compatible Cauchy matrix is supplied by starfire-protocol::fec.
 rusty_erasure = "0.4.4"
 sha2 = "0.10"
-aes = "0.8"
+aes = "0.9"
 aes-gcm = "0.10"
 # House XML, not quick-xml. rusty_xml-reader is the xmlTextReader pull parser
 # and gives `local_name()` with the prefix already stripped plus
