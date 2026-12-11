@@ -28,7 +28,7 @@ pub fn pin_key(salt: &[u8], pin: &str) -> [u8; 16] {
 /// Fill an array with OS randomness (salt, challenges, secrets).
 pub fn random_bytes<const N: usize>() -> crate::Result<[u8; N]> {
     let mut b = [0u8; N];
-    getrandom::getrandom(&mut b).map_err(|e| crate::Error::Protocol(format!("OS RNG: {e}")))?;
+    getrandom::fill(&mut b).map_err(|e| crate::Error::Protocol(format!("OS RNG: {e}")))?;
     Ok(b)
 }
 
