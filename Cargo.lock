@@ -2619,7 +2619,7 @@ version = "0.0.2"
 dependencies = [
  "aes",
  "aes-gcm",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "rcgen",
  "rustls",
  "rustls-pki-types",
@@ -2664,7 +2664,7 @@ name = "starfire-protocol"
 version = "0.0.2"
 dependencies = [
  "aes",
- "getrandom 0.2.17",
+ "getrandom 0.4.3",
  "p256",
  "rcgen",
  "rusty_erasure",
