@@ -492,8 +492,8 @@ pub mod reassembly {
         /// Give the appended shards back to the block as ordinary slots: used
         /// when a shard of the wrong length shows the block is not uniform.
         fn spill(self, blk: &mut Block) {
-            for i in 0..self.contig {
-                blk.shards[i] = Some(if i == 0 {
+            for (i, slot) in blk.shards.iter_mut().take(self.contig).enumerate() {
+                *slot = Some(if i == 0 {
                     self.shard0()
                 } else {
                     self.shard(i).to_vec()

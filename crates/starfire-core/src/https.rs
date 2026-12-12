@@ -35,6 +35,9 @@ impl HttpsClient {
         client_key_pem: &str,
         pinned_host_cert_der: Option<Vec<u8>>,
     ) -> crate::Result<Self> {
+        // ring has no post-quantum support yet. Moving to aws-lc-rs would swap the
+        // whole TLS stack, so that is a separate decision, not a lint fix.
+        #[allow(deprecated)]
         let provider = Arc::new(rustls::crypto::ring::default_provider());
         let certs = load_certs(client_cert_pem)?;
         let key = load_key(client_key_pem)?;

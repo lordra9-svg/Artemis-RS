@@ -48,8 +48,20 @@ fn main() {
         std::process::exit(2);
     });
     let label = env::args().nth(2).unwrap_or_else(|| "stream".into());
-    let bytes = std::fs::read(&path).expect("read pcap");
-    let file = pcap::parse(&bytes).expect("parse pcap");
+    let bytes = match std::fs::read(&path) {
+        Ok(bytes) => bytes,
+        Err(e) => {
+            eprintln!("stream-bench: cannot read {path}: {e}");
+            std::process::exit(1);
+        }
+    };
+    let file = match pcap::parse(&bytes) {
+        Ok(file) => file,
+        Err(e) => {
+            eprintln!("stream-bench: cannot parse {path}: {e:?}");
+            std::process::exit(1);
+        }
+    };
 
     let (mut packets, mut video_bytes) = (0u64, 0u64);
     let mut first_ts: Option<u32> = None;
