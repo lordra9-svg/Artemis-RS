@@ -7,7 +7,7 @@
 //! default (ECDSA P-256). If the host rejects it in `getservercert`, switch to
 //! RSA-2048 (the Moonlight-compatible choice). [CAPTURE-LOCKED]
 
-use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair};
+use rcgen::{CertificateParams, DistinguishedName, DnType, KeyPair, PKCS_ECDSA_P256_SHA256};
 
 use crate::hex;
 use crate::pairing::crypto::random_bytes;
@@ -26,7 +26,9 @@ pub struct ClientIdentity {
 impl ClientIdentity {
     /// Generate a fresh identity (new key + self-signed cert + random unique id).
     pub fn generate(device_name: &str) -> crate::Result<Self> {
-        let key_pair = KeyPair::generate().map_err(cert_err)?;
+        // rcgen 0.14 defaults KeyPair::generate() to P-384; pairing signing and
+        // Sunshine verification expect P-256/SHA-256 (see sign()).
+        let key_pair = KeyPair::generate_for(&PKCS_ECDSA_P256_SHA256).map_err(cert_err)?;
         let mut params = CertificateParams::new(Vec::<String>::new()).map_err(cert_err)?;
         let mut dn = DistinguishedName::new();
         dn.push(DnType::CommonName, "Starfire");
