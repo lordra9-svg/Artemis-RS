@@ -576,7 +576,7 @@ checksum = "914c195c4d7fbc5ed7f88d14cbf85914d5c664967658d43404b263913a477e82"
 dependencies = [
  "cpubits",
  "ctutils",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hybrid-array",
  "num-traits",
  "rand_core 0.10.1",
@@ -601,7 +601,7 @@ version = "0.2.2"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ce6e4c961d6cd6c9a86db418387425e8bdeaf05b3c8bc1411e6dca4c252f1453"
 dependencies = [
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "hybrid-array",
  "rand_core 0.10.1",
 ]
@@ -802,7 +802,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "39cab71617ae0d63f51a36d69f866391735b51691dbda63cf6f96d042b63efeb"
 dependencies = [
  "libc",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
@@ -923,13 +923,13 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
-version = "0.4.3"
+version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "300e883d756b2e4ec94e02791f39b04b522276138852cfc41d9fb7e904106099"
+checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
 dependencies = [
  "cfg-if",
  "libc",
- "r-efi 6.0.0",
+ "r-efi 7.2.0",
  "rand_core 0.10.1",
 ]
 
@@ -1196,9 +1196,9 @@ checksum = "bbd2bcb4c963f2ddae06a2efc7e9f3591312473c50c6685e1f298068316e66fe"
 
 [[package]]
 name = "libc"
-version = "0.2.186"
+version = "0.2.191"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "68ab91017fe16c622486840e4c83c9a37afeff978bd239b5293d61ece587de66"
+checksum = "65cd87c9a6d60536580b316ad985726104730a5151c99845f2490428ef91240a"
 
 [[package]]
 name = "libloading"
@@ -2055,9 +2055,9 @@ checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
 name = "r-efi"
-version = "6.0.0"
+version = "7.2.0"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f8dcc9c7d52a811697d2151c701e0d08956f92b0e24136cf4cf27b57a6a0d9bf"
+checksum = "985ede7b27e96936c369ba18787c9178af0ef38d130792fc88e936242a7071c4"
 
 [[package]]
 name = "rand_core"
@@ -2215,14 +2215,14 @@ dependencies = [
  "errno",
  "libc",
  "linux-raw-sys 0.12.1",
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
 name = "rustls"
-version = "0.23.48"
+version = "0.23.49"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "86c8de8f13bac4bb046743409c751e2343621c0293a805c143ede57c5c95c3f8"
+checksum = "4f50569e424c72a5b49c9f321ca3ecde65f8eb362d4e4c97d651575eb6bec11f"
 dependencies = [
  "once_cell",
  "ring",
@@ -2277,9 +2277,9 @@ dependencies = [
 
 [[package]]
 name = "rusty_alloc-api"
-version = "2.7.0"
+version = "2.7.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "cabfc58a5cec69b18daedf8d1a948384f4301fa1f68f5bb1720ec07fafc0e24b"
+checksum = "e165d7d3a7b35ca2accf64684dc3de46890f8836901385b2d074bb3da7375611"
 dependencies = [
  "rusty_alloc",
 ]
@@ -2320,18 +2320,18 @@ checksum = "f6ba9c57bfcab8ed6b8476e8076724e72d9473bae72952aed175f98e97a27f07"
 
 [[package]]
 name = "rusty_xml-core"
-version = "0.11.1"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c8f4b1bc023ae6424a89c2b36112221f573b4dd60aedd52d281a70f48e2db688"
+checksum = "ac2e3a421c75045f298e811834f57006ce72259842f2cab5c651fd55c625b17f"
 dependencies = [
  "rusty_xml-tree",
 ]
 
 [[package]]
 name = "rusty_xml-parser"
-version = "0.11.1"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9e2e284c4ce9d57fd36d7e9dc133d09800f58ec52feaef6996ea43d618c23329"
+checksum = "f8a20bd7535853e1a4ba73780fa9c8290696664b3d2b2cbd18f5c7695f39aed7"
 dependencies = [
  "rusty_xml-core",
  "rusty_xml-sax",
@@ -2340,9 +2340,9 @@ dependencies = [
 
 [[package]]
 name = "rusty_xml-reader"
-version = "0.11.1"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d930191c1946cc0f8684fb42d0b3535aaa43bc05d9267670e8e0d88cedb55c38"
+checksum = "2047baea8bffe5c0e2598f5ca1ee80b4a784b593bd154a90d1824d99129ba565"
 dependencies = [
  "rusty_xml-parser",
  "rusty_xml-tree",
@@ -2350,15 +2350,15 @@ dependencies = [
 
 [[package]]
 name = "rusty_xml-sax"
-version = "0.11.1"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "98e37e7e19d7b717b55cf488bfdc693950ad5abf8e384feb9284f0e85e926ae8"
+checksum = "39f288c71520a8d9847e897494b3765ab66255af550ce896520750378e2d4b1f"
 
 [[package]]
 name = "rusty_xml-tree"
-version = "0.11.1"
+version = "0.11.3"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "39d6eaa3eaeda15cc7e81736dda9d82dd9d28c5f1591eb9b3a1f2373a3fcde11"
+checksum = "101ce44376b1c85de7456a6872cb1f9645fa320e25557efcb5a8a7de57ab18ff"
 dependencies = [
  "compact_str",
 ]
@@ -2417,9 +2417,9 @@ checksum = "8a7852d02fc848982e0c167ef163aaff9cd91dc640ba85e263cb1ce46fae51cd"
 
 [[package]]
 name = "serde"
-version = "1.0.228"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "9a8e94ea7f378bd32cbbd37198a4a91436180c5bb472411e48b5ec2e2124ae9e"
+checksum = "8437a8b4601ee770ce0c773480d21c760ee62f8fd64acfa662c4ab70a984f7a9"
 dependencies = [
  "serde_core",
  "serde_derive",
@@ -2427,22 +2427,22 @@ dependencies = [
 
 [[package]]
 name = "serde_core"
-version = "1.0.228"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "41d385c7d4ca58e59fc732af25c3983b67ac852c1a25000afe1175de458b67ad"
+checksum = "10d1b8f4d9b0d838d1d99669695e4f1624eee663c864b8082bf19e9ee97d9d28"
 dependencies = [
  "serde_derive",
 ]
 
 [[package]]
 name = "serde_derive"
-version = "1.0.228"
+version = "1.0.230"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d540f220d3187173da220f885ab66608367b6574e925011a9353e4badda91d79"
+checksum = "b0ae7ca74a3d1f19b1f0505dd53c9be96d8f4b54175516764124da7422cfb85e"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 3.0.10",
 ]
 
 [[package]]
@@ -2575,9 +2575,9 @@ dependencies = [
 
 [[package]]
 name = "socket2"
-version = "0.6.5"
+version = "0.6.7"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c3d1e2c7f27f8d4cb10542a02c49005dbd6e93095799d6f3be745fae9f8fedd4"
+checksum = "6c82ecb6d3ec0fdcb95f7888314ae961077031c05fb6977ed0f27dab5433f17b"
 dependencies = [
  "libc",
  "windows-sys 0.61.2",
@@ -2649,7 +2649,7 @@ version = "0.0.2"
 dependencies = [
  "aes 0.9.4",
  "aes-gcm",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "rcgen",
  "rustls",
  "rustls-pki-types",
@@ -2694,7 +2694,7 @@ name = "starfire-protocol"
 version = "0.0.2"
 dependencies = [
  "aes 0.9.4",
- "getrandom 0.4.3",
+ "getrandom 0.4.4",
  "p256",
  "rcgen",
  "rusty_erasure",
@@ -3410,7 +3410,7 @@ version = "0.1.11"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "c2a7b1c03c876122aa43f3020e6c3c3ee5c05081c9a00739faf7503aeba10d22"
 dependencies = [
- "windows-sys 0.61.2",
+ "windows-sys 0.52.0",
 ]
 
 [[package]]
