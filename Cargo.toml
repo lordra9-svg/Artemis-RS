@@ -34,7 +34,7 @@ tracing = "0.1"
 rusty_erasure = "0.4.4"
 sha2 = "0.10"
 aes = "0.9"
-aes-gcm = "0.10"
+aes-gcm = "0.11"
 # House XML, not quick-xml. rusty_xml-reader is the xmlTextReader pull parser
 # and gives `local_name()` with the prefix already stripped plus
 # `get_attribute(name)`, so the GameStream parsers lost their own helpers.
