@@ -198,13 +198,35 @@ impl PairingClient {
         let mut server_challenge = [0u8; 16];
         server_challenge.copy_from_slice(&dec[32..48]);
 
-        // Phases 3–4 — commit to + reveal our secret.
+        // Phases 3–4 — commit to + reveal our secret. Authenticate the host's
+        // pairing secret against the cert from phase 1 before trusting the cert
+        // or revealing our secret in phase 4.
         let client_secret = random_bytes::<16>()?;
-        let _pairing_secret =
-            self.server_challenge_resp(&key, &server_challenge, &client_secret)?;
+        let pairing_secret = self.server_challenge_resp(&key, &server_challenge, &client_secret)?;
+        verify_server_pairing_secret(&server_cert, &pairing_secret)?;
         self.client_pairing_secret(&client_secret)?;
         Ok(server_cert)
     }
+}
+
+/// The host `pairingsecret` blob is `server_secret (16 bytes) ‖ signature`;
+/// the signature is over `server_secret` with the host certificate's key.
+const SERVER_SECRET_LEN: usize = 16;
+
+/// Verify a host `pairingsecret` blob against the plaintext certificate from
+/// phase 1. Rejects short/malformed blobs and signatures from another key.
+pub fn verify_server_pairing_secret(
+    server_cert_pem: &[u8],
+    pairing_secret: &[u8],
+) -> crate::Result<()> {
+    if pairing_secret.len() <= SERVER_SECRET_LEN {
+        return Err(crate::Error::Protocol(format!(
+            "pairingsecret too short: {} bytes (need {SERVER_SECRET_LEN}-byte secret + signature)",
+            pairing_secret.len()
+        )));
+    }
+    let (server_secret, server_signature) = pairing_secret.split_at(SERVER_SECRET_LEN);
+    crate::pairing::verify_cert_signature(server_cert_pem, server_secret, server_signature)
 }
 
 /// Parse a `/pair` response envelope, hex-decoding the binary fields.
@@ -250,6 +272,33 @@ mod tests {
         let xml = br#"<root status_code="400"><paired>0</paired></root>"#;
         let r = parse_pair_response(xml).unwrap();
         assert!(!r.paired);
+    }
+
+    #[test]
+    fn verifies_server_pairing_secret_against_plaincert() {
+        let host = ClientIdentity::generate("host-test").unwrap();
+        let secret = [0x5au8; 16];
+        let signature = host.sign(&secret).unwrap();
+        let mut blob = secret.to_vec();
+        blob.extend_from_slice(&signature);
+
+        verify_server_pairing_secret(host.cert_pem.as_bytes(), &blob).unwrap();
+
+        // A tampered server secret no longer matches the host signature.
+        let mut tampered = blob.clone();
+        tampered[0] ^= 1;
+        assert!(verify_server_pairing_secret(host.cert_pem.as_bytes(), &tampered).is_err());
+
+        // A signature from a different certificate/key fails.
+        let other = ClientIdentity::generate("other-host").unwrap();
+        assert!(verify_server_pairing_secret(other.cert_pem.as_bytes(), &blob).is_err());
+
+        // Truncated and malformed blobs fail closed.
+        assert!(verify_server_pairing_secret(host.cert_pem.as_bytes(), &secret).is_err());
+        assert!(verify_server_pairing_secret(host.cert_pem.as_bytes(), b"").is_err());
+        let mut bad_sig = secret.to_vec();
+        bad_sig.extend_from_slice(b"\x30\x00");
+        assert!(verify_server_pairing_secret(host.cert_pem.as_bytes(), &bad_sig).is_err());
     }
 
     /// Submit a PIN to the local test Sunshine via its web API (auto-PIN), out of
