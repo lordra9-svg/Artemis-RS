@@ -7,6 +7,14 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.0.3](https://github.com/lordra9-svg/Artemis-RS/compare/starfire-protocol-v0.0.2...starfire-protocol-v0.0.3) - 2026-12-17
+
+### Other
+
+- *(deps)* bump rcgen from 0.13.2 to 0.14.12 ([#13](https://github.com/lordra9-svg/Artemis-RS/pull/13))
+- *(deps)* bump aes from 0.8.4 to 0.9.4 ([#5](https://github.com/lordra9-svg/Artemis-RS/pull/5))
+- *(deps)* bump getrandom from 0.2.17 to 0.4.3 ([#8](https://github.com/lordra9-svg/Artemis-RS/pull/8))
+
 ## [0.0.2](https://github.com/Remade-With-Rust/starfire/compare/starfire-protocol-v0.0.1...starfire-protocol-v0.0.2) - 2026-11-29
 
 ### Other
