@@ -10,8 +10,16 @@
 //!     so we read to EOF.
 
 use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
+
+/// Maximum RTSP response header size (excluding the terminating `\r\n\r\n`).
+/// Matches the HTTP client cap: far above Sunshine's small responses, while
+/// bounding memory from a hostile/broken peer.
+pub const MAX_RTSP_HEADER_BYTES: usize = 64 * 1024;
+/// Maximum RTSP response body size (16 MiB). DESCRIBE SDP bodies are tiny;
+/// the cap also applies to close-delimited (no Content-Length) responses.
+pub const MAX_RTSP_BODY_BYTES: usize = 16 * 1024 * 1024;
 
 /// Per-stream UDP server ports learned from SETUP.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
@@ -210,7 +218,13 @@ impl RtspClient {
         let mut packet = req.into_bytes();
         packet.extend_from_slice(body);
 
-        let mut stream = TcpStream::connect((self.host.as_str(), self.port))?;
+        let addr = (self.host.as_str(), self.port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| {
+                crate::Error::Protocol(format!("could not resolve {}:{}", self.host, self.port))
+            })?;
+        let mut stream = TcpStream::connect_timeout(&addr, self.timeout)?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
         stream.write_all(&packet)?;
@@ -400,14 +414,29 @@ fn parse_server_port(transport: Option<&str>) -> crate::Result<u16> {
         .ok_or_else(|| crate::Error::Protocol(format!("SETUP: no server_port in {t:?}")))
 }
 
-fn read_response(stream: &mut TcpStream) -> crate::Result<RtspResponse> {
+fn read_response<R: Read>(stream: &mut R) -> crate::Result<RtspResponse> {
     let mut buf = Vec::new();
     let mut tmp = [0u8; 4096];
+    let mut scan_from = 0usize;
 
     let header_end = loop {
-        if let Some(pos) = find_subslice(&buf, b"\r\n\r\n") {
-            break pos + 4;
+        if let Some(pos) = find_subslice(&buf[scan_from..], b"\r\n\r\n") {
+            let sep = scan_from + pos;
+            if sep > MAX_RTSP_HEADER_BYTES {
+                return Err(crate::Error::Protocol(format!(
+                    "RTSP: response headers exceed {MAX_RTSP_HEADER_BYTES} bytes"
+                )));
+            }
+            break sep + 4;
         }
+        if buf.len() > MAX_RTSP_HEADER_BYTES + 4 {
+            return Err(crate::Error::Protocol(format!(
+                "RTSP: response headers exceed {MAX_RTSP_HEADER_BYTES} bytes"
+            )));
+        }
+        // Only scan the newly appended bytes plus a 3-byte overlap so the
+        // terminator search stays linear in the response size.
+        scan_from = buf.len().saturating_sub(3);
         let n = stream.read(&mut tmp)?;
         if n == 0 {
             return Err(crate::Error::Protocol(
@@ -438,9 +467,22 @@ fn read_response(stream: &mut TcpStream) -> crate::Result<RtspResponse> {
         }
     }
 
+    if let Some(len) = content_length {
+        if len > MAX_RTSP_BODY_BYTES {
+            return Err(crate::Error::Protocol(format!(
+                "RTSP: response body length {len} exceeds {MAX_RTSP_BODY_BYTES} bytes"
+            )));
+        }
+    }
+
     // Sunshine omits Content-Length and closes the connection, so when it is
     // absent we read until EOF; when present we read exactly that many bytes.
     let mut body = buf[header_end..].to_vec();
+    if body.len() > MAX_RTSP_BODY_BYTES {
+        return Err(crate::Error::Protocol(format!(
+            "RTSP: response body exceeds {MAX_RTSP_BODY_BYTES} bytes"
+        )));
+    }
     loop {
         if let Some(len) = content_length {
             if body.len() >= len {
@@ -450,6 +492,11 @@ fn read_response(stream: &mut TcpStream) -> crate::Result<RtspResponse> {
         let n = stream.read(&mut tmp)?;
         if n == 0 {
             break;
+        }
+        if body.len() + n > MAX_RTSP_BODY_BYTES {
+            return Err(crate::Error::Protocol(format!(
+                "RTSP: response body exceeds {MAX_RTSP_BODY_BYTES} bytes"
+            )));
         }
         body.extend_from_slice(&tmp[..n]);
     }
@@ -498,6 +545,30 @@ mod tests {
             with.replace("a=x-sf-client.recvBufferBytes:4194304\r\n", ""),
             plain
         );
+    }
+
+    #[test]
+    fn read_response_parses_and_bounds_responses() {
+        let mut ok = std::io::Cursor::new(
+            b"RTSP/1.0 200 OK\r\nCSeq: 1\r\nContent-Length: 2\r\n\r\nhi".to_vec(),
+        );
+        let resp = read_response(&mut ok).unwrap();
+        assert_eq!(resp.status, 200);
+        assert_eq!(resp.body, b"hi");
+
+        let big_header = format!(
+            "RTSP/1.0 200 OK\r\nX: {}\r\n\r\n",
+            "a".repeat(MAX_RTSP_HEADER_BYTES + 1)
+        );
+        let mut hdr = std::io::Cursor::new(big_header.into_bytes());
+        assert!(read_response(&mut hdr).is_err());
+
+        let declared_too_big = format!(
+            "RTSP/1.0 200 OK\r\nContent-Length: {}\r\n\r\n",
+            MAX_RTSP_BODY_BYTES + 1
+        );
+        let mut body = std::io::Cursor::new(declared_too_big.into_bytes());
+        assert!(read_response(&mut body).is_err());
     }
 
     #[test]

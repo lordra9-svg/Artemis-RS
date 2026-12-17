@@ -72,6 +72,14 @@ fn parse_port(s: &str) -> crate::Result<u16> {
         .map_err(|_| crate::Error::Protocol(format!("invalid port {s:?}")))
 }
 
+/// Maximum HTTP response header size (excluding the terminating `\r\n\r\n`).
+/// 64 KiB is well above the headers of the small GameStream XML endpoints while
+/// bounding memory use by a hostile or broken peer.
+pub const MAX_HTTP_HEADER_BYTES: usize = 64 * 1024;
+/// Maximum HTTP response body size (16 MiB). Covers the largest XML response
+/// (`/applist`, `/launch`) with ample headroom without allowing unbounded reads.
+pub const MAX_HTTP_BODY_BYTES: usize = 16 * 1024 * 1024;
+
 /// A minimal HTTP/1.1 response: status code + body bytes.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct HttpResponse {
@@ -119,8 +127,76 @@ pub fn http_get(
     );
     stream.write_all(request.as_bytes())?;
 
+    read_http_response(&mut stream, false)
+}
+
+/// Read a full `Connection: close` HTTP response with header/body size caps.
+/// `tolerate_unexpected_eof` preserves the HTTPS behavior where a peer that
+/// closes without a TLS `close_notify` still yields any complete response read.
+pub(crate) fn read_http_response<R: Read>(
+    stream: &mut R,
+    tolerate_unexpected_eof: bool,
+) -> crate::Result<HttpResponse> {
+    read_http_response_limited(
+        stream,
+        MAX_HTTP_HEADER_BYTES,
+        MAX_HTTP_BODY_BYTES,
+        tolerate_unexpected_eof,
+    )
+}
+
+fn read_http_response_limited<R: Read>(
+    stream: &mut R,
+    max_header: usize,
+    max_body: usize,
+    tolerate_unexpected_eof: bool,
+) -> crate::Result<HttpResponse> {
     let mut raw = Vec::new();
-    stream.read_to_end(&mut raw)?;
+    let mut tmp = [0u8; 4096];
+    let mut header_end: Option<usize> = None;
+    let mut scan_from = 0usize;
+
+    loop {
+        if header_end.is_none() {
+            if let Some(pos) = find_subslice(&raw[scan_from..], b"\r\n\r\n") {
+                let sep = scan_from + pos;
+                if sep > max_header {
+                    return Err(crate::Error::Protocol(format!(
+                        "HTTP response headers exceed {max_header} bytes"
+                    )));
+                }
+                header_end = Some(sep + 4);
+            } else {
+                if raw.len() > max_header + 4 {
+                    return Err(crate::Error::Protocol(format!(
+                        "HTTP response headers exceed {max_header} bytes"
+                    )));
+                }
+                scan_from = raw.len().saturating_sub(3);
+            }
+        }
+        if let Some(end) = header_end {
+            if raw.len().saturating_sub(end) > max_body {
+                return Err(crate::Error::Protocol(format!(
+                    "HTTP response body exceeds {max_body} bytes"
+                )));
+            }
+        }
+
+        let n = match stream.read(&mut tmp) {
+            Ok(0) => break,
+            Ok(n) => n,
+            Err(e)
+                if e.kind() == std::io::ErrorKind::UnexpectedEof
+                    && tolerate_unexpected_eof
+                    && !raw.is_empty() =>
+            {
+                break;
+            }
+            Err(e) => return Err(e.into()),
+        };
+        raw.extend_from_slice(&tmp[..n]);
+    }
     parse_http_response(&raw)
 }
 
@@ -130,6 +206,16 @@ pub fn http_get(
 pub fn parse_http_response(raw: &[u8]) -> crate::Result<HttpResponse> {
     let sep = find_subslice(raw, b"\r\n\r\n")
         .ok_or_else(|| crate::Error::Protocol("no header/body separator in response".into()))?;
+    if sep > MAX_HTTP_HEADER_BYTES {
+        return Err(crate::Error::Protocol(format!(
+            "HTTP response headers exceed {MAX_HTTP_HEADER_BYTES} bytes"
+        )));
+    }
+    if raw.len() - (sep + 4) > MAX_HTTP_BODY_BYTES {
+        return Err(crate::Error::Protocol(format!(
+            "HTTP response body exceeds {MAX_HTTP_BODY_BYTES} bytes"
+        )));
+    }
     let header = &raw[..sep];
     let body = raw[sep + 4..].to_vec();
 
@@ -194,6 +280,21 @@ mod tests {
         assert_eq!(HostAddress::parse("fe80::1").unwrap().host, "fe80::1");
         assert!(HostAddress::parse("host:notaport").is_err());
         assert!(HostAddress::parse("").is_err());
+    }
+
+    #[test]
+    fn bounded_http_read_rejects_oversized_header_and_body() {
+        let mut ok = std::io::Cursor::new(b"HTTP/1.1 200 OK\r\n\r\nhello".to_vec());
+        let r = read_http_response_limited(&mut ok, 64, 64, false).unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"hello");
+
+        let mut big_header =
+            std::io::Cursor::new(b"HTTP/1.1 200 OK\r\nX: 1234567890\r\n\r\n".to_vec());
+        assert!(read_http_response_limited(&mut big_header, 16, 64, false).is_err());
+
+        let mut big_body = std::io::Cursor::new(b"HTTP/1.1 200 OK\r\n\r\n0123456789".to_vec());
+        assert!(read_http_response_limited(&mut big_body, 64, 4, false).is_err());
     }
 
     #[test]

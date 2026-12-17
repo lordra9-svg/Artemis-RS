@@ -7,8 +7,8 @@
 //!
 //! rustls with the `ring` provider; no global state (provider passed explicitly).
 
-use std::io::{Read, Write};
-use std::net::TcpStream;
+use std::io::Write;
+use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -17,7 +17,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
 
-use crate::discovery::{parse_http_response, HttpResponse};
+use crate::discovery::{read_http_response, HttpResponse};
 
 /// An mTLS HTTPS client bound to one client identity + (optionally) one pinned
 /// host certificate.
@@ -79,7 +79,11 @@ impl HttpsClient {
             .map_err(|e| crate::Error::Protocol(format!("invalid server name {host}: {e}")))?;
         let conn = ClientConnection::new(self.config.clone(), server_name).map_err(tls_err)?;
 
-        let sock = TcpStream::connect((host, port))?;
+        let addr = (host, port)
+            .to_socket_addrs()?
+            .next()
+            .ok_or_else(|| crate::Error::Protocol(format!("could not resolve {host}:{port}")))?;
+        let sock = TcpStream::connect_timeout(&addr, timeout)?;
         sock.set_read_timeout(Some(timeout))?;
         sock.set_write_timeout(Some(timeout))?;
         let mut tls = StreamOwned::new(conn, sock);
@@ -91,13 +95,7 @@ impl HttpsClient {
 
         // A peer that closes without close_notify surfaces as UnexpectedEof; that
         // is a normal end-of-response here, so keep whatever we read.
-        let mut raw = Vec::new();
-        if let Err(e) = tls.read_to_end(&mut raw) {
-            if raw.is_empty() {
-                return Err(e.into());
-            }
-        }
-        parse_http_response(&raw)
+        read_http_response(&mut tls, true)
     }
 }
 
