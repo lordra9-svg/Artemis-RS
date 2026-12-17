@@ -9,8 +9,8 @@
 //! dependency enters the tree yet.
 
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
-use std::time::Duration;
+use std::net::{SocketAddr, TcpStream, ToSocketAddrs};
+use std::time::{Duration, Instant};
 
 use crate::serverinfo::ServerInfo;
 
@@ -105,6 +105,59 @@ pub fn probe(address: &HostAddress) -> crate::Result<ServerInfo> {
     ServerInfo::parse(&resp.body)
 }
 
+/// Resolve `host:port` and connect, trying every resolved address within a
+/// single `timeout` budget (so address fallback cannot multiply the connect
+/// budget). Returns the last error only if no address succeeds.
+pub(crate) fn connect_with_timeout(
+    host: &str,
+    port: u16,
+    timeout: Duration,
+) -> crate::Result<TcpStream> {
+    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    if addrs.is_empty() {
+        return Err(crate::Error::Protocol(format!(
+            "could not resolve {host}:{port}"
+        )));
+    }
+    let deadline = Instant::now() + timeout;
+    Ok(try_connect_addrs(&addrs, deadline, |addr, remaining| {
+        TcpStream::connect_timeout(&addr, remaining)
+    })?)
+}
+
+fn try_connect_addrs<T, F>(
+    addrs: &[SocketAddr],
+    deadline: Instant,
+    mut connect: F,
+) -> std::io::Result<T>
+where
+    F: FnMut(SocketAddr, Duration) -> std::io::Result<T>,
+{
+    if addrs.is_empty() {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::InvalidInput,
+            "no resolved addresses",
+        ));
+    }
+    let mut last_err = None;
+    for &addr in addrs {
+        let now = Instant::now();
+        if now >= deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "connection timed out before all addresses were tried",
+            ));
+        }
+        let remaining = deadline.saturating_duration_since(now);
+        match connect(addr, remaining) {
+            Ok(stream) => return Ok(stream),
+            Err(e) => last_err = Some(e),
+        }
+    }
+    last_err
+        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "connection timed out"))
+}
+
 /// Issue a one-shot `GET` and read the full response (server closes the
 /// connection). Std-only; for the unauthenticated HTTP control port.
 pub fn http_get(
@@ -113,12 +166,7 @@ pub fn http_get(
     path: &str,
     timeout: Duration,
 ) -> crate::Result<HttpResponse> {
-    let addr = (host, port)
-        .to_socket_addrs()?
-        .next()
-        .ok_or_else(|| crate::Error::Protocol(format!("could not resolve {host}:{port}")))?;
-
-    let mut stream = TcpStream::connect_timeout(&addr, timeout)?;
+    let mut stream = connect_with_timeout(host, port, timeout)?;
     stream.set_read_timeout(Some(timeout))?;
     stream.set_write_timeout(Some(timeout))?;
 
@@ -154,6 +202,7 @@ fn read_http_response_limited<R: Read>(
     let mut raw = Vec::new();
     let mut tmp = [0u8; 4096];
     let mut header_end: Option<usize> = None;
+    let mut content_length: Option<usize> = None;
     let mut scan_from = 0usize;
 
     loop {
@@ -164,6 +213,14 @@ fn read_http_response_limited<R: Read>(
                     return Err(crate::Error::Protocol(format!(
                         "HTTP response headers exceed {max_header} bytes"
                     )));
+                }
+                content_length = parse_content_length(&raw[..sep])?;
+                if let Some(len) = content_length {
+                    if len > max_body {
+                        return Err(crate::Error::Protocol(format!(
+                            "HTTP response body length {len} exceeds {max_body} bytes"
+                        )));
+                    }
                 }
                 header_end = Some(sep + 4);
             } else {
@@ -176,7 +233,13 @@ fn read_http_response_limited<R: Read>(
             }
         }
         if let Some(end) = header_end {
-            if raw.len().saturating_sub(end) > max_body {
+            let body_len = raw.len().saturating_sub(end);
+            if let Some(len) = content_length {
+                if body_len >= len {
+                    return finish_http_response(raw, header_end, content_length);
+                }
+            }
+            if body_len > max_body {
                 return Err(crate::Error::Protocol(format!(
                     "HTTP response body exceeds {max_body} bytes"
                 )));
@@ -186,6 +249,17 @@ fn read_http_response_limited<R: Read>(
         let n = match stream.read(&mut tmp) {
             Ok(0) => break,
             Ok(n) => n,
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
+                ) =>
+            {
+                if http_response_complete(&raw, header_end, content_length) {
+                    return finish_http_response(raw, header_end, content_length);
+                }
+                return Err(e.into());
+            }
             Err(e)
                 if e.kind() == std::io::ErrorKind::UnexpectedEof
                     && tolerate_unexpected_eof
@@ -197,7 +271,68 @@ fn read_http_response_limited<R: Read>(
         };
         raw.extend_from_slice(&tmp[..n]);
     }
+    finish_http_response(raw, header_end, content_length)
+}
+
+fn http_response_complete(
+    raw: &[u8],
+    header_end: Option<usize>,
+    content_length: Option<usize>,
+) -> bool {
+    match (header_end, content_length) {
+        (Some(end), Some(len)) => raw.len().saturating_sub(end) >= len,
+        _ => false,
+    }
+}
+
+fn finish_http_response(
+    mut raw: Vec<u8>,
+    header_end: Option<usize>,
+    content_length: Option<usize>,
+) -> crate::Result<HttpResponse> {
+    if let (Some(end), Some(len)) = (header_end, content_length) {
+        let body_len = raw.len().saturating_sub(end);
+        if body_len < len {
+            return Err(crate::Error::Protocol(format!(
+                "HTTP response body truncated: got {body_len} of {len} bytes"
+            )));
+        }
+        raw.truncate(end + len);
+    }
     parse_http_response(&raw)
+}
+
+fn parse_content_length(header: &[u8]) -> crate::Result<Option<usize>> {
+    let mut content_length = None;
+    for line in header.split(|&b| b == b'\n') {
+        let line = if line.ends_with(b"\r") {
+            &line[..line.len() - 1]
+        } else {
+            line
+        };
+        let Some(colon) = line.iter().position(|&b| b == b':') else {
+            continue;
+        };
+        let name = line[..colon].trim_ascii();
+        if !name.eq_ignore_ascii_case(b"content-length") {
+            continue;
+        }
+        let value = line[colon + 1..].trim_ascii();
+        let text = std::str::from_utf8(value)
+            .map_err(|_| crate::Error::Protocol("Content-Length is not UTF-8".into()))?;
+        let len: usize = text
+            .parse()
+            .map_err(|_| crate::Error::Protocol(format!("invalid Content-Length: {text:?}")))?;
+        if let Some(prev) = content_length {
+            if prev != len {
+                return Err(crate::Error::Protocol(
+                    "conflicting Content-Length headers".into(),
+                ));
+            }
+        }
+        content_length = Some(len);
+    }
+    Ok(content_length)
 }
 
 /// Parse a raw HTTP/1.1 response into status + body. Pure (no I/O), so it is unit
@@ -245,6 +380,114 @@ fn find_subslice(haystack: &[u8], needle: &[u8]) -> Option<usize> {
 #[allow(clippy::unwrap_used, clippy::expect_used)]
 mod tests {
     use super::*;
+
+    struct ScriptedReader {
+        chunks: std::collections::VecDeque<std::io::Result<Vec<u8>>>,
+        reads: usize,
+    }
+
+    impl ScriptedReader {
+        fn new(chunks: Vec<std::io::Result<Vec<u8>>>) -> Self {
+            Self {
+                chunks: chunks.into_iter().collect(),
+                reads: 0,
+            }
+        }
+    }
+
+    impl std::io::Read for ScriptedReader {
+        fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+            self.reads += 1;
+            match self.chunks.pop_front() {
+                Some(Ok(chunk)) => {
+                    let n = chunk.len().min(buf.len());
+                    buf[..n].copy_from_slice(&chunk[..n]);
+                    if n < chunk.len() {
+                        self.chunks.push_front(Ok(chunk[n..].to_vec()));
+                    }
+                    Ok(n)
+                }
+                Some(Err(e)) => Err(e),
+                None => Ok(0),
+            }
+        }
+    }
+
+    #[test]
+    fn connect_addrs_uses_fallback_within_budget() {
+        let addrs: Vec<std::net::SocketAddr> = vec![
+            "127.0.0.1:1".parse().unwrap(),
+            "127.0.0.1:2".parse().unwrap(),
+        ];
+        let timeout = Duration::from_secs(60);
+        let deadline = Instant::now() + timeout;
+        let mut tried = Vec::new();
+        let mut remaining = Vec::new();
+        let result = try_connect_addrs(&addrs, deadline, |addr, left| {
+            tried.push(addr);
+            remaining.push(left);
+            if tried.len() == 1 {
+                Err(std::io::Error::new(
+                    std::io::ErrorKind::ConnectionRefused,
+                    "refused",
+                ))
+            } else {
+                Ok(42u8)
+            }
+        })
+        .unwrap();
+        assert_eq!(result, 42);
+        assert_eq!(tried, addrs);
+        assert!(remaining[0] <= timeout);
+        assert!(remaining[1] <= remaining[0]);
+        assert!(remaining[1] > Duration::ZERO);
+
+        let mut single_calls = 0;
+        let value = try_connect_addrs(
+            &addrs[..1],
+            Instant::now() + Duration::from_secs(60),
+            |_, left| {
+                single_calls += 1;
+                assert!(left > Duration::ZERO && left <= timeout);
+                Ok::<_, std::io::Error>(7u8)
+            },
+        )
+        .unwrap();
+        assert_eq!(value, 7);
+        assert_eq!(single_calls, 1);
+    }
+
+    #[test]
+    fn connect_addrs_returns_last_error_or_timeout() {
+        let addrs: Vec<std::net::SocketAddr> = vec![
+            "127.0.0.1:1".parse().unwrap(),
+            "127.0.0.1:2".parse().unwrap(),
+        ];
+        let err = try_connect_addrs(
+            &addrs,
+            Instant::now() + Duration::from_secs(60),
+            |addr, _| {
+                let kind = if addr.port() == 1 {
+                    std::io::ErrorKind::ConnectionRefused
+                } else {
+                    std::io::ErrorKind::ConnectionReset
+                };
+                Err::<(), _>(std::io::Error::new(kind, format!("port {}", addr.port())))
+            },
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::ConnectionReset);
+        assert!(err.to_string().contains("port 2"));
+
+        let mut calls = 0;
+        let err = try_connect_addrs(&addrs, Instant::now(), |_, _| {
+            calls += 1;
+            Ok::<(), std::io::Error>(())
+        })
+        .unwrap_err();
+        assert_eq!(calls, 0);
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
 
     #[test]
     fn host_address_parse_forms() {
@@ -295,6 +538,52 @@ mod tests {
 
         let mut big_body = std::io::Cursor::new(b"HTTP/1.1 200 OK\r\n\r\n0123456789".to_vec());
         assert!(read_http_response_limited(&mut big_body, 64, 4, false).is_err());
+    }
+
+    #[test]
+    fn complete_content_length_response_survives_stall() {
+        let mut reader = ScriptedReader::new(vec![
+            Ok(b"HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n".to_vec()),
+            Ok(b"hi".to_vec()),
+            Err(std::io::Error::new(std::io::ErrorKind::TimedOut, "stalled")),
+        ]);
+        let r = read_http_response(&mut reader, true).unwrap();
+        assert_eq!(r.status, 200);
+        assert_eq!(r.body, b"hi");
+        assert_eq!(reader.reads, 2);
+    }
+
+    #[test]
+    fn incomplete_content_length_response_timeout_is_error() {
+        let mut reader = ScriptedReader::new(vec![
+            Ok(b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".to_vec()),
+            Ok(b"hi".to_vec()),
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "stalled",
+            )),
+        ]);
+        let err = read_http_response(&mut reader, true).unwrap_err();
+        match err {
+            crate::Error::Io(e) => {
+                assert_eq!(e.kind(), std::io::ErrorKind::WouldBlock);
+            }
+            other => panic!("expected io error, got {other:?}"),
+        }
+        assert_eq!(reader.reads, 3);
+    }
+
+    #[test]
+    fn content_length_is_validated_and_capped() {
+        let mut bad = ScriptedReader::new(vec![Ok(
+            b"HTTP/1.1 200 OK\r\nContent-Length: nope\r\n\r\n".to_vec(),
+        )]);
+        assert!(read_http_response(&mut bad, true).is_err());
+
+        let mut big = ScriptedReader::new(vec![Ok(
+            b"HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\n".to_vec(),
+        )]);
+        assert!(read_http_response_limited(&mut big, 64, 4, true).is_err());
     }
 
     #[test]

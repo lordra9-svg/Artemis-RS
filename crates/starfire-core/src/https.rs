@@ -8,7 +8,6 @@
 //! rustls with the `ring` provider; no global state (provider passed explicitly).
 
 use std::io::Write;
-use std::net::{TcpStream, ToSocketAddrs};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -79,11 +78,7 @@ impl HttpsClient {
             .map_err(|e| crate::Error::Protocol(format!("invalid server name {host}: {e}")))?;
         let conn = ClientConnection::new(self.config.clone(), server_name).map_err(tls_err)?;
 
-        let addr = (host, port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| crate::Error::Protocol(format!("could not resolve {host}:{port}")))?;
-        let sock = TcpStream::connect_timeout(&addr, timeout)?;
+        let sock = crate::discovery::connect_with_timeout(host, port, timeout)?;
         sock.set_read_timeout(Some(timeout))?;
         sock.set_write_timeout(Some(timeout))?;
         let mut tls = StreamOwned::new(conn, sock);

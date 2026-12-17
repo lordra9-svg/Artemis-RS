@@ -10,7 +10,6 @@
 //!     so we read to EOF.
 
 use std::io::{Read, Write};
-use std::net::{TcpStream, ToSocketAddrs};
 use std::time::Duration;
 
 /// Maximum RTSP response header size (excluding the terminating `\r\n\r\n`).
@@ -218,13 +217,8 @@ impl RtspClient {
         let mut packet = req.into_bytes();
         packet.extend_from_slice(body);
 
-        let addr = (self.host.as_str(), self.port)
-            .to_socket_addrs()?
-            .next()
-            .ok_or_else(|| {
-                crate::Error::Protocol(format!("could not resolve {}:{}", self.host, self.port))
-            })?;
-        let mut stream = TcpStream::connect_timeout(&addr, self.timeout)?;
+        let mut stream =
+            crate::discovery::connect_with_timeout(&self.host, self.port, self.timeout)?;
         stream.set_read_timeout(Some(self.timeout))?;
         stream.set_write_timeout(Some(self.timeout))?;
         stream.write_all(&packet)?;
