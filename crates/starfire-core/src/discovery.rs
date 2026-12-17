@@ -154,8 +154,9 @@ where
             Err(e) => last_err = Some(e),
         }
     }
-    last_err
-        .ok_or_else(|| std::io::Error::new(std::io::ErrorKind::TimedOut, "connection timed out"))
+    Err(last_err.unwrap_or_else(|| {
+        std::io::Error::new(std::io::ErrorKind::TimedOut, "connection timed out")
+    }))
 }
 
 /// Issue a one-shot `GET` and read the full response (server closes the
