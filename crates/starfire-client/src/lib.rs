@@ -277,12 +277,13 @@ impl fmt::Display for ClientStats {
         )?;
         writeln!(
             f,
-            "packets       : {} video  {} after-complete  {} duplicate  {} malformed  {} foreign  (rcvbuf {} KB)",
+            "packets       : {} video  {} after-complete  {} duplicate  {} malformed  {} foreign  {} dropped-media  (rcvbuf {} KB)",
             self.net.video_packets,
             r.late_packets,
             r.duplicate_packets,
             r.malformed_packets,
             self.net.foreign_packets,
+            self.net.dropped_media_packets,
             self.net.video_rcvbuf / 1024
         )?;
         writeln!(
@@ -404,6 +405,7 @@ impl StatsState {
                 video_bytes: n.video_bytes - nb.video_bytes,
                 audio_packets: n.audio_packets - nb.audio_packets,
                 foreign_packets: n.foreign_packets - nb.foreign_packets,
+                dropped_media_packets: n.dropped_media_packets - nb.dropped_media_packets,
                 video_rcvbuf: n.video_rcvbuf,
                 audio_rcvbuf: n.audio_rcvbuf,
             },
@@ -1138,15 +1140,18 @@ mod tests {
         let mut st = StatsState::new();
         st.reassembly.frames_lost = 7;
         st.net.video_packets = 1000;
+        st.net.dropped_media_packets = 5;
         st.net.video_rcvbuf = 4096;
         st.frames_decoded = 50;
         st.receive.record_us(900);
         st.reset();
         st.reassembly.frames_lost = 9; // two more since the reset
         st.net.video_packets = 1300;
+        st.net.dropped_media_packets = 9;
         let snap = st.snapshot();
         assert_eq!(snap.reassembly.frames_lost, 2);
         assert_eq!(snap.net.video_packets, 300);
+        assert_eq!(snap.net.dropped_media_packets, 4);
         assert_eq!(snap.net.video_rcvbuf, 4096, "a size, not a counter");
         assert_eq!(snap.frames_decoded, 0);
         assert_eq!(snap.receive.count, 0);
@@ -1158,5 +1163,6 @@ mod tests {
         let text = st.snapshot().to_string();
         assert!(text.contains("client total"));
         assert!(text.contains("decoder lag"));
+        assert!(text.contains("dropped-media"));
     }
 }

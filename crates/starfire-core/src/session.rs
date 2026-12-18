@@ -67,10 +67,11 @@ pub fn pair(
 /// are stamped with their arrival time **on the receive thread**, so time spent
 /// queued behind the consumer shows up in the latency numbers instead of hiding.
 ///
-/// The queue is bounded: when it is full, media events are dropped (newest
-/// first) and counted in a rate-limited log so a slow consumer cannot grow
-/// memory or block the receive threads. Terminal `Disconnected` events are
-/// retried rather than dropped.
+/// The queue is bounded: when it is full (or a terminal event is waiting for a
+/// slot), media events are dropped (newest first), counted, and reported via a
+/// rate-limited log emitted outside the receive threads, so a slow consumer
+/// cannot grow memory or block the receive threads. Terminal `Disconnected`
+/// events are retried with priority rather than dropped.
 #[derive(Debug)]
 pub enum SessionEvent {
     /// One video datagram (RTP + NV header + shard).
@@ -116,8 +117,9 @@ const EVENT_DROP_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_s
 
 /// Create the bounded channel that carries [`SessionEvent`]s from a
 /// [`StreamSession`] to its consumer. Media events never block the receive
-/// threads: if the queue fills, the newest media event is dropped and logged
-/// (rate-limited). Terminal control events are retried until delivered.
+/// threads: if the queue fills (or a terminal event is pending), the newest
+/// media event is dropped and counted; a rate-limited log is emitted from the
+/// control thread. Terminal control events are retried until delivered.
 pub fn event_channel() -> (
     std::sync::mpsc::SyncSender<SessionEvent>,
     std::sync::mpsc::Receiver<SessionEvent>,
@@ -133,6 +135,9 @@ pub struct NetStats {
     pub audio_packets: u64,
     /// Datagrams from an address other than the host — discarded.
     pub foreign_packets: u64,
+    /// Media events dropped because the bounded event queue was full or a
+    /// terminal control event was waiting for a slot.
+    pub dropped_media_packets: u64,
     /// Receive-buffer sizes the OS actually granted (bytes).
     pub video_rcvbuf: usize,
     pub audio_rcvbuf: usize,
@@ -144,6 +149,7 @@ struct NetCounters {
     video_bytes: std::sync::atomic::AtomicU64,
     audio_packets: std::sync::atomic::AtomicU64,
     foreign_packets: std::sync::atomic::AtomicU64,
+    dropped_media_packets: std::sync::atomic::AtomicU64,
 }
 
 enum ControlCmd {
@@ -153,7 +159,9 @@ enum ControlCmd {
 
 /// A cheap, cloneable handle for talking to the host over the control channel.
 /// Messages are handed to a dedicated control thread, which wakes immediately
-/// and sends them — input never waits behind video receive or decode.
+/// and sends them — input never waits behind video receive or decode. Sends
+/// after the control thread has closed admission (terminal error/disconnect or
+/// teardown) fail safely and are ignored.
 #[derive(Clone)]
 pub struct ControlHandle {
     tx: std::sync::mpsc::Sender<ControlCmd>,
@@ -266,6 +274,7 @@ struct RecvCtx {
     pool: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     counters: std::sync::Arc<NetCounters>,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    terminal_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
 }
 
 /// Receive loop for one media socket. Datagrams are classified by their
@@ -281,10 +290,6 @@ fn recv_loop(ctx: RecvCtx) {
     starfire_rt::promote_current_thread(starfire_rt::Role::Network);
     let mut last_ping = Instant::now() - PING_INTERVAL;
     let mut ping_seq = 0u32;
-    let mut err_logged = false;
-    let mut dropped = 0u64;
-    let mut dropped_since_log = 0u64;
-    let mut last_drop_log = Instant::now() - EVENT_DROP_LOG_INTERVAL;
     while !ctx.stop.load(Ordering::Relaxed) {
         if last_ping.elapsed() >= PING_INTERVAL {
             let _ = ctx
@@ -321,19 +326,14 @@ fn recv_loop(ctx: RecvCtx) {
                         .fetch_add(n as u64, Ordering::Relaxed);
                     SessionEvent::Video { at, data: buf }
                 };
-                match try_send_media_event(&ctx.events, event, &ctx.pool) {
-                    MediaSendResult::Sent => {}
-                    MediaSendResult::Dropped => {
-                        dropped += 1;
-                        dropped_since_log += 1;
-                        if last_drop_log.elapsed() >= EVENT_DROP_LOG_INTERVAL {
-                            eprintln!(
-                                "[stream] event queue full: dropped {dropped_since_log} media datagram(s) ({dropped} total)"
-                            );
-                            dropped_since_log = 0;
-                            last_drop_log = Instant::now();
-                        }
-                    }
+                match try_send_media_event(
+                    &ctx.events,
+                    event,
+                    &ctx.pool,
+                    &ctx.counters,
+                    &ctx.terminal_pending,
+                ) {
+                    MediaSendResult::Sent | MediaSendResult::Dropped => {}
                     MediaSendResult::Disconnected => return, // consumer is gone
                 }
             }
@@ -346,10 +346,8 @@ fn recv_loop(ctx: RecvCtx) {
                     // ping as a reset on the next receive; the socket is fine.
                     std::io::ErrorKind::ConnectionReset => {}
                     _ => {
-                        if !err_logged {
-                            eprintln!("[stream] media recv error: {e} (kind {:?})", e.kind());
-                            err_logged = true;
-                        }
+                        // Never log synchronously from a media receive thread;
+                        // back off briefly and retry the socket instead.
                         std::thread::sleep(std::time::Duration::from_millis(5));
                     }
                 }
@@ -373,20 +371,35 @@ enum MediaSendResult {
     Disconnected,
 }
 
-/// Non-blocking enqueue for a media datagram. If the bounded queue is full the
-/// newest event is dropped and its buffer recycled, so the receive thread keeps
-/// servicing the socket instead of waiting on a slow consumer.
+/// Non-blocking enqueue for a media datagram. If the bounded queue is full, or
+/// a terminal control event is waiting for a slot, the newest media event is
+/// dropped and its buffer recycled, so the receive thread keeps servicing the
+/// socket instead of waiting on a slow consumer.
 fn try_send_media_event(
     events: &std::sync::mpsc::SyncSender<SessionEvent>,
     event: SessionEvent,
     pool: &std::sync::Mutex<Vec<Vec<u8>>>,
+    counters: &NetCounters,
+    terminal_pending: &std::sync::atomic::AtomicBool,
 ) -> MediaSendResult {
+    if terminal_pending.load(std::sync::atomic::Ordering::Acquire) {
+        if let SessionEvent::Video { data, .. } | SessionEvent::Audio { data, .. } = event {
+            recycle_into(pool, data);
+        }
+        counters
+            .dropped_media_packets
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        return MediaSendResult::Dropped;
+    }
     match events.try_send(event) {
         Ok(()) => MediaSendResult::Sent,
         Err(std::sync::mpsc::TrySendError::Full(event)) => {
             if let SessionEvent::Video { data, .. } | SessionEvent::Audio { data, .. } = event {
                 recycle_into(pool, data);
             }
+            counters
+                .dropped_media_packets
+                .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
             MediaSendResult::Dropped
         }
         Err(std::sync::mpsc::TrySendError::Disconnected(_)) => MediaSendResult::Disconnected,
@@ -396,24 +409,47 @@ fn try_send_media_event(
 /// Enqueue a control/terminal event without dropping it. Media threads never
 /// block on a full queue; this helper retries with a short sleep while the
 /// consumer makes room, and exits promptly if the session is stopping or the
-/// receiver is gone.
+/// receiver is gone. `terminal_pending` is raised while waiting so receive
+/// threads stop claiming freed media slots.
 fn send_control_event(
     events: &std::sync::mpsc::SyncSender<SessionEvent>,
     mut event: SessionEvent,
     stop: &std::sync::atomic::AtomicBool,
+    terminal_pending: &std::sync::atomic::AtomicBool,
 ) {
+    terminal_pending.store(true, std::sync::atomic::Ordering::Release);
     loop {
         match events.try_send(event) {
-            Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => return,
+            Ok(()) | Err(std::sync::mpsc::TrySendError::Disconnected(_)) => break,
             Err(std::sync::mpsc::TrySendError::Full(returned)) => {
                 if stop.load(std::sync::atomic::Ordering::Relaxed) {
-                    return;
+                    break;
                 }
                 event = returned;
                 std::thread::sleep(std::time::Duration::from_millis(1));
             }
         }
     }
+    terminal_pending.store(false, std::sync::atomic::Ordering::Release);
+}
+
+/// Drop the command-admission receiver (so `ControlHandle` senders start
+/// failing instead of filling an unserviced queue) and then deliver the terminal
+/// event with priority over media enqueueing.
+fn close_control_with_event(
+    rx: std::sync::mpsc::Receiver<ControlCmd>,
+    events: &std::sync::mpsc::SyncSender<SessionEvent>,
+    reason: String,
+    stop: &std::sync::atomic::AtomicBool,
+    terminal_pending: &std::sync::atomic::AtomicBool,
+) {
+    drop(rx);
+    send_control_event(
+        events,
+        SessionEvent::Disconnected(reason),
+        stop,
+        terminal_pending,
+    );
 }
 
 /// The control thread: connect ENet (reporting the outcome through `ready`),
@@ -426,6 +462,8 @@ fn control_loop(
     rtt_us: std::sync::Arc<std::sync::atomic::AtomicU32>,
     events: std::sync::mpsc::SyncSender<SessionEvent>,
     stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    terminal_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    counters: std::sync::Arc<NetCounters>,
 ) {
     use crate::control::{ControlChannel, ControlEvent};
     use std::sync::atomic::Ordering;
@@ -459,6 +497,8 @@ fn control_loop(
     }
 
     let mut batch: Vec<Vec<u8>> = Vec::new();
+    let mut logged_drops = 0u64;
+    let mut last_drop_log = Instant::now() - EVENT_DROP_LOG_INTERVAL;
     loop {
         // Sleep until there is something to send, or the service tick.
         let mut stop = false;
@@ -487,12 +527,13 @@ fn control_loop(
         if !batch.is_empty() {
             for m in batch.drain(..) {
                 if let Err(e) = control.queue(0, &m) {
-                    send_control_event(
+                    return close_control_with_event(
+                        rx,
                         &events,
-                        SessionEvent::Disconnected(format!("control send: {e}")),
+                        format!("control send: {e}"),
                         &stop_flag,
+                        &terminal_pending,
                     );
-                    return;
                 }
             }
             control.flush();
@@ -504,24 +545,35 @@ fn control_loop(
         loop {
             match control.poll() {
                 Ok(Some(ControlEvent::Disconnected)) => {
-                    send_control_event(
+                    return close_control_with_event(
+                        rx,
                         &events,
-                        SessionEvent::Disconnected("the host closed the control channel".into()),
+                        "the host closed the control channel".into(),
                         &stop_flag,
+                        &terminal_pending,
                     );
-                    return;
                 }
                 Ok(Some(_)) => {}
                 Ok(None) => break,
                 Err(e) => {
-                    send_control_event(
+                    return close_control_with_event(
+                        rx,
                         &events,
-                        SessionEvent::Disconnected(format!("control channel: {e}")),
+                        format!("control channel: {e}"),
                         &stop_flag,
+                        &terminal_pending,
                     );
-                    return;
                 }
             }
+        }
+        let dropped = counters.dropped_media_packets.load(Ordering::Relaxed);
+        if dropped != logged_drops && last_drop_log.elapsed() >= EVENT_DROP_LOG_INTERVAL {
+            eprintln!(
+                "[stream] event queue full: dropped {} media datagram(s) ({dropped} total)",
+                dropped - logged_drops
+            );
+            logged_drops = dropped;
+            last_drop_log = Instant::now();
         }
         rtt_us.store(
             control.rtt().as_micros().min(u32::MAX as u128) as u32,
@@ -598,9 +650,17 @@ impl StreamSession {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<crate::Result<()>>(1);
         let rtt_us = Arc::new(AtomicU32::new(0));
         let stop = Arc::new(AtomicBool::new(false));
+        let terminal_pending = Arc::new(AtomicBool::new(false));
+        let counters = Arc::new(NetCounters::default());
         let mut threads = Vec::with_capacity(3);
         {
-            let (rtt, ev, stop_flag) = (rtt_us.clone(), events.clone(), stop.clone());
+            let (rtt, ev, stop_flag, term, cnt) = (
+                rtt_us.clone(),
+                events.clone(),
+                stop.clone(),
+                terminal_pending.clone(),
+                counters.clone(),
+            );
             let connect_data = rs.control_connect_data;
             threads.push(std::thread::spawn(move || {
                 control_loop(
@@ -611,6 +671,8 @@ impl StreamSession {
                     rtt,
                     ev,
                     stop_flag,
+                    term,
+                    cnt,
                 )
             }));
         }
@@ -638,7 +700,6 @@ impl StreamSession {
         // 16-byte payload; verified against stock Sunshine from a separate client
         // machine, both video and audio routed correctly.]
         let pool = Arc::new(Mutex::new(Vec::new()));
-        let counters = Arc::new(NetCounters::default());
         let ping_payload = Arc::new(rs.ping_payload);
         for (sock, ping_addr) in [(video, video_addr), (audio, audio_addr)] {
             let ctx = RecvCtx {
@@ -651,6 +712,7 @@ impl StreamSession {
                 pool: pool.clone(),
                 counters: counters.clone(),
                 stop: stop.clone(),
+                terminal_pending: terminal_pending.clone(),
             };
             threads.push(std::thread::spawn(move || recv_loop(ctx)));
         }
@@ -686,6 +748,7 @@ impl StreamSession {
             video_bytes: self.counters.video_bytes.load(Relaxed),
             audio_packets: self.counters.audio_packets.load(Relaxed),
             foreign_packets: self.counters.foreign_packets.load(Relaxed),
+            dropped_media_packets: self.counters.dropped_media_packets.load(Relaxed),
             video_rcvbuf: self.rcvbuf.0,
             audio_rcvbuf: self.rcvbuf.1,
         }
@@ -724,6 +787,7 @@ mod tests {
     struct Rig {
         events: mpsc::Receiver<SessionEvent>,
         stop: Arc<AtomicBool>,
+        terminal_pending: Arc<AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
         pool: Arc<Mutex<Vec<Vec<u8>>>>,
         counters: Arc<NetCounters>,
@@ -748,6 +812,7 @@ mod tests {
             let client_addr = SocketAddr::from((lo, sock.local_addr().unwrap().port()));
             let (tx, events) = event_channel();
             let stop = Arc::new(AtomicBool::new(false));
+            let terminal_pending = Arc::new(AtomicBool::new(false));
             let pool = Arc::new(Mutex::new(Vec::new()));
             let counters = Arc::new(NetCounters::default());
             let ctx = RecvCtx {
@@ -760,11 +825,13 @@ mod tests {
                 pool: pool.clone(),
                 counters: counters.clone(),
                 stop: stop.clone(),
+                terminal_pending: terminal_pending.clone(),
             };
             let thread = Some(std::thread::spawn(move || recv_loop(ctx)));
             Self {
                 events,
                 stop,
+                terminal_pending,
                 thread,
                 pool,
                 counters,
@@ -955,6 +1022,8 @@ mod tests {
                 rtt2,
                 ev_tx,
                 Arc::new(AtomicBool::new(false)),
+                Arc::new(AtomicBool::new(false)),
+                Arc::new(NetCounters::default()),
             )
         });
         let outcome = ready_rx
@@ -966,6 +1035,10 @@ mod tests {
             tx: cmd_tx,
             rtt_us: rtt,
         };
+        assert!(
+            handle.tx.send(ControlCmd::Send(vec![1])).is_err(),
+            "command admission is closed after the control thread exits"
+        );
         handle.request_idr(); // thread is gone: must be a silent no-op
         handle.send_input(vec![1, 2, 3]);
         assert_eq!(handle.rtt(), Duration::ZERO);
@@ -975,12 +1048,14 @@ mod tests {
     fn full_queue_drops_newest_media_without_blocking_and_recycles_buffer() {
         let (tx, rx) = mpsc::sync_channel::<SessionEvent>(1);
         let pool = Arc::new(Mutex::new(Vec::new()));
+        let counters = NetCounters::default();
+        let terminal_pending = AtomicBool::new(false);
         let first = SessionEvent::Video {
             at: Instant::now(),
             data: b"first".to_vec(),
         };
         assert_eq!(
-            try_send_media_event(&tx, first, &pool),
+            try_send_media_event(&tx, first, &pool, &counters, &terminal_pending),
             MediaSendResult::Sent
         );
         let second = SessionEvent::Audio {
@@ -989,12 +1064,17 @@ mod tests {
         };
         let start = Instant::now();
         assert_eq!(
-            try_send_media_event(&tx, second, &pool),
+            try_send_media_event(&tx, second, &pool, &counters, &terminal_pending),
             MediaSendResult::Dropped
         );
         assert!(
             start.elapsed() < Duration::from_millis(100),
             "enqueue must not block on a full queue"
+        );
+        assert_eq!(
+            counters.dropped_media_packets.load(Ordering::Relaxed),
+            1,
+            "drop counter increments"
         );
         assert_eq!(pool.lock().unwrap().len(), 1, "dropped buffer is recycled");
         match rx.try_recv() {
@@ -1007,9 +1087,80 @@ mod tests {
             data: vec![1],
         };
         assert_eq!(
-            try_send_media_event(&tx, third, &pool),
+            try_send_media_event(&tx, third, &pool, &counters, &terminal_pending),
             MediaSendResult::Disconnected
         );
+        assert_eq!(counters.dropped_media_packets.load(Ordering::Relaxed), 1);
+    }
+
+    #[test]
+    fn media_events_are_suppressed_and_recycled_while_terminal_pending() {
+        let (tx, rx) = mpsc::sync_channel::<SessionEvent>(1);
+        let pool = Arc::new(Mutex::new(Vec::new()));
+        let counters = NetCounters::default();
+        let terminal_pending = AtomicBool::new(true);
+        let event = SessionEvent::Video {
+            at: Instant::now(),
+            data: vec![1, 2, 3],
+        };
+        assert_eq!(
+            try_send_media_event(&tx, event, &pool, &counters, &terminal_pending),
+            MediaSendResult::Dropped
+        );
+        assert!(
+            rx.try_recv().is_err(),
+            "media must not be queued while terminal pending"
+        );
+        assert_eq!(
+            pool.lock().unwrap().len(),
+            1,
+            "suppressed buffer is recycled"
+        );
+        assert_eq!(counters.dropped_media_packets.load(Ordering::Relaxed), 1);
+
+        terminal_pending.store(false, Ordering::Release);
+        let event = SessionEvent::Audio {
+            at: Instant::now(),
+            data: vec![4],
+        };
+        assert_eq!(
+            try_send_media_event(&tx, event, &pool, &counters, &terminal_pending),
+            MediaSendResult::Sent
+        );
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(SessionEvent::Audio { data, .. }) if data == vec![4]
+        ));
+    }
+
+    #[test]
+    fn receive_thread_drops_media_while_terminal_pending_and_resumes_after() {
+        let rig = Rig::new(b"");
+        rig.terminal_pending.store(true, Ordering::Release);
+        rig.host_video
+            .send_to(b"suppressed", rig.client_addr)
+            .unwrap();
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while rig.counters.dropped_media_packets.load(Ordering::Relaxed) == 0
+            && Instant::now() < deadline
+        {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(
+            rig.counters.dropped_media_packets.load(Ordering::Relaxed),
+            1
+        );
+        assert!(
+            rig.events.try_recv().is_err(),
+            "suppressed media must not reach the consumer"
+        );
+
+        rig.terminal_pending.store(false, Ordering::Release);
+        rig.host_video.send_to(b"resumed", rig.client_addr).unwrap();
+        match rig.next() {
+            SessionEvent::Video { data, .. } => assert_eq!(data, b"resumed"),
+            other => panic!("expected resumed video, got {other:?}"),
+        }
     }
 
     #[test]
@@ -1021,25 +1172,126 @@ mod tests {
         })
         .expect("fill queue");
         let stop = Arc::new(AtomicBool::new(false));
+        let terminal_pending = Arc::new(AtomicBool::new(false));
         let tx2 = tx.clone();
         let stop2 = stop.clone();
+        let term2 = terminal_pending.clone();
         let sender = std::thread::spawn(move || {
             send_control_event(
                 &tx2,
                 SessionEvent::Disconnected("host closed".into()),
                 &stop2,
+                &term2,
             )
         });
-        std::thread::sleep(Duration::from_millis(20));
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !terminal_pending.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(
+            terminal_pending.load(Ordering::Acquire),
+            "terminal pending flag is set while retrying"
+        );
         assert!(
             !sender.is_finished(),
             "control event must wait for room instead of being dropped"
         );
+
+        let pool = Arc::new(Mutex::new(Vec::new()));
+        let counters = NetCounters::default();
+        let media = SessionEvent::Video {
+            at: Instant::now(),
+            data: vec![7],
+        };
+        assert_eq!(
+            try_send_media_event(&tx, media, &pool, &counters, &terminal_pending),
+            MediaSendResult::Dropped
+        );
+        assert_eq!(pool.lock().unwrap().len(), 1);
+
         assert!(matches!(rx.try_recv(), Ok(SessionEvent::Video { .. })));
         match rx.recv_timeout(Duration::from_secs(2)) {
             Ok(SessionEvent::Disconnected(why)) => assert_eq!(why, "host closed"),
             other => panic!("expected disconnect, got {other:?}"),
         }
         sender.join().unwrap();
+        assert!(
+            !terminal_pending.load(Ordering::Acquire),
+            "terminal pending flag is cleared after delivery"
+        );
+    }
+
+    #[test]
+    fn terminal_event_clears_pending_when_receiver_gone_or_stopped() {
+        let stop = AtomicBool::new(false);
+        let terminal_pending = AtomicBool::new(false);
+        let (tx, rx) = mpsc::sync_channel::<SessionEvent>(1);
+        drop(rx);
+        send_control_event(
+            &tx,
+            SessionEvent::Disconnected("receiver gone".into()),
+            &stop,
+            &terminal_pending,
+        );
+        assert!(!terminal_pending.load(Ordering::Acquire));
+
+        let (tx, _rx) = mpsc::sync_channel::<SessionEvent>(1);
+        tx.try_send(SessionEvent::Video {
+            at: Instant::now(),
+            data: vec![1],
+        })
+        .expect("fill queue");
+        let stopped = AtomicBool::new(true);
+        let terminal_pending = AtomicBool::new(false);
+        send_control_event(
+            &tx,
+            SessionEvent::Disconnected("stopped".into()),
+            &stopped,
+            &terminal_pending,
+        );
+        assert!(!terminal_pending.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn terminal_failure_closes_command_admission_while_event_queue_is_full() {
+        let (cmd_tx, cmd_rx) = mpsc::channel::<ControlCmd>();
+        let (ev_tx, ev_rx) = mpsc::sync_channel::<SessionEvent>(1);
+        ev_tx
+            .try_send(SessionEvent::Video {
+                at: Instant::now(),
+                data: vec![1],
+            })
+            .expect("fill queue");
+        let stop = Arc::new(AtomicBool::new(false));
+        let terminal_pending = Arc::new(AtomicBool::new(false));
+        let tx2 = ev_tx.clone();
+        let stop2 = stop.clone();
+        let term2 = terminal_pending.clone();
+        let sender = std::thread::spawn(move || {
+            close_control_with_event(
+                cmd_rx,
+                &tx2,
+                "control channel failed".into(),
+                &stop2,
+                &term2,
+            )
+        });
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !terminal_pending.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        assert!(terminal_pending.load(Ordering::Acquire));
+        assert!(
+            cmd_tx.send(ControlCmd::Send(vec![1])).is_err(),
+            "command admission is closed before waiting for an event slot"
+        );
+        assert!(!sender.is_finished());
+        assert!(matches!(ev_rx.try_recv(), Ok(SessionEvent::Video { .. })));
+        match ev_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(SessionEvent::Disconnected(why)) => assert_eq!(why, "control channel failed"),
+            other => panic!("expected disconnect, got {other:?}"),
+        }
+        sender.join().unwrap();
+        assert!(!terminal_pending.load(Ordering::Acquire));
     }
 }
