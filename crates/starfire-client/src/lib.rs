@@ -814,7 +814,7 @@ impl Pipeline {
             .unwrap_or(Codec::Hevc);
 
         let (launch_cfg, announce_cfg) = stream_configs(cfg);
-        let (events_tx, events) = std::sync::mpsc::channel::<SessionEvent>();
+        let (events_tx, events) = session::event_channel();
         let sess = StreamSession::start(
             client,
             &cfg.host,
