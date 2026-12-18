@@ -602,16 +602,21 @@ impl MediaFoundationDecoder {
         let mut scan0: *mut u8 = std::ptr::null_mut();
         let mut pitch: i32 = 0;
         two_d.Lock2D(&mut scan0, &mut pitch).map_err(mferr)?;
-        let stride = pitch.unsigned_abs() as usize;
-        let h = self.height.max(1) as usize;
-        let ch = h.div_ceil(2);
+        let (stride, y_len, cbcr_len) = match validate_lock2d(scan0, pitch, self.width, self.height)
+        {
+            Ok(valid) => valid,
+            Err(e) => {
+                let _ = two_d.Unlock2D();
+                return Err(e);
+            }
+        };
 
         // NV12 in a single surface: Y plane (h rows), then interleaved CbCr
         // (h/2 rows), both at `stride`.
-        let mut y = vec![0u8; stride * h];
-        std::ptr::copy_nonoverlapping(scan0, y.as_mut_ptr(), stride * h);
-        let mut cbcr = vec![0u8; stride * ch];
-        std::ptr::copy_nonoverlapping(scan0.add(stride * h), cbcr.as_mut_ptr(), stride * ch);
+        let mut y = vec![0u8; y_len];
+        std::ptr::copy_nonoverlapping(scan0, y.as_mut_ptr(), y_len);
+        let mut cbcr = vec![0u8; cbcr_len];
+        std::ptr::copy_nonoverlapping(scan0.add(y_len), cbcr.as_mut_ptr(), cbcr_len);
         let _ = two_d.Unlock2D();
 
         Ok(VideoFrame {
@@ -624,6 +629,48 @@ impl MediaFoundationDecoder {
             native_d3d11: None,
         })
     }
+}
+
+/// Validate a locked `IMF2DBuffer` surface before any row-pointer arithmetic.
+/// Returns `(stride, y_plane_len, cbcr_plane_len)` in bytes. Rejects null
+/// pointers, non-positive (bottom-up) pitch, strides narrower than the frame,
+/// and plane sizes that would overflow `usize`.
+fn validate_lock2d(
+    scan0: *const u8,
+    pitch: i32,
+    width: u32,
+    height: u32,
+) -> Result<(usize, usize, usize), DecodeError> {
+    if scan0.is_null() {
+        return Err(DecodeError::Failed(
+            "media foundation: locked output surface is null".into(),
+        ));
+    }
+    if pitch <= 0 {
+        return Err(DecodeError::Failed(format!(
+            "media foundation: invalid output surface pitch {pitch}"
+        )));
+    }
+    let stride = pitch as usize;
+    if stride < width as usize {
+        return Err(DecodeError::Failed(format!(
+            "media foundation: output surface stride {stride} is narrower than frame width {width}"
+        )));
+    }
+    let h = height.max(1) as usize;
+    let ch = h.div_ceil(2);
+    let y_len = stride.checked_mul(h).ok_or_else(|| {
+        DecodeError::Failed("media foundation: output surface Y plane size overflow".into())
+    })?;
+    let cbcr_len = stride.checked_mul(ch).ok_or_else(|| {
+        DecodeError::Failed("media foundation: output surface chroma plane size overflow".into())
+    })?;
+    if y_len.checked_add(cbcr_len).is_none() {
+        return Err(DecodeError::Failed(
+            "media foundation: output surface size overflow".into(),
+        ));
+    }
+    Ok((stride, y_len, cbcr_len))
 }
 
 impl Decoder for MediaFoundationDecoder {
@@ -796,5 +843,18 @@ mod tests {
             MediaFoundationDecoder::new(Codec::Av1),
             Err(DecodeError::UnsupportedCodec(Codec::Av1))
         ));
+    }
+
+    #[test]
+    fn lock2d_validation_rejects_null_pitch_and_narrow_stride() {
+        let ptr = 1u8 as *const u8;
+        assert!(validate_lock2d(std::ptr::null(), 64, 16, 16).is_err());
+        assert!(validate_lock2d(ptr, 0, 16, 16).is_err());
+        assert!(validate_lock2d(ptr, -64, 16, 16).is_err());
+        assert!(validate_lock2d(ptr, 8, 16, 16).is_err());
+        assert_eq!(
+            validate_lock2d(ptr, 64, 16, 16).ok(),
+            Some((64, 64 * 16, 64 * 8))
+        );
     }
 }
