@@ -171,6 +171,7 @@ impl SessionClaim {
             ));
         }
         state.session_claimed = true;
+        drop(state);
         Ok(Self {
             shared,
             committed: false,
