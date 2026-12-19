@@ -153,11 +153,13 @@ impl EventShared {
     }
 }
 
-/// Exclusive admission token for one live [`StreamSession`] on an event
-/// channel. Dropping the token (including early start errors) releases the
-/// channel claim for reuse only through a fresh session.
+/// Exclusive admission token for one [`StreamSession`] on an event channel.
+/// Once committed (a session actually starts), the channel remains permanently
+/// claimed so stale terminal state can never leak into a reused session.
+/// Dropping an uncommitted token (early start failure) releases the claim.
 struct SessionClaim {
     shared: std::sync::Arc<EventShared>,
+    committed: bool,
 }
 
 impl SessionClaim {
@@ -165,18 +167,27 @@ impl SessionClaim {
         let mut state = shared.lock();
         if state.session_claimed {
             return Err(crate::Error::Protocol(
-                "session event channel is already claimed by a live session".into(),
+                "session event channel is already claimed by a session".into(),
             ));
         }
         state.session_claimed = true;
-        Ok(Self { shared })
+        Ok(Self {
+            shared,
+            committed: false,
+        })
+    }
+
+    fn commit(&mut self) {
+        self.committed = true;
     }
 }
 
 impl Drop for SessionClaim {
     fn drop(&mut self) {
-        let mut state = self.shared.lock();
-        state.session_claimed = false;
+        if !self.committed {
+            let mut state = self.shared.lock();
+            state.session_claimed = false;
+        }
     }
 }
 
@@ -397,8 +408,10 @@ fn event_channel_with_capacity(capacity: usize) -> (EventSender, EventReceiver) 
 /// recorded in a dedicated slot, wakes blocked receivers, and is delivered with
 /// priority without waiting for media capacity.
 ///
-/// Each channel admits at most one live [`StreamSession`] at a time; pass a
-/// fresh channel to each `StreamSession::start` call.
+/// Each channel can back at most one started [`StreamSession`]: once a session
+/// actually starts, the channel stays permanently claimed. Pass a fresh
+/// channel to every `StreamSession::start` call; start attempts that fail before
+/// a session exists release their claim.
 pub fn event_channel() -> (EventSender, EventReceiver) {
     event_channel_with_capacity(EVENT_QUEUE_CAPACITY)
 }
@@ -831,8 +844,9 @@ impl StreamSession {
     /// `client` must already be paired. `events` should be the sender from
     /// [`event_channel`]: media events are dropped non-blockingly when the queue
     /// is full, while a terminal control event uses its dedicated slot and
-    /// never waits for media capacity. Each event channel admits one live
-    /// session at a time; use a fresh [`event_channel`] for a new session.
+    /// never waits for media capacity. Each event channel can back one started
+    /// session for its lifetime; use a fresh [`event_channel`] for each session
+    /// (early start failures before a session exists release the claim).
     pub fn start(
         client: crate::launch::PairedClient,
         host: &str,
@@ -847,7 +861,7 @@ impl StreamSession {
         use std::sync::{mpsc, Arc, Mutex};
         use std::time::Duration;
 
-        let claim = SessionClaim::acquire(events.shared.clone())?;
+        let mut claim = SessionClaim::acquire(events.shared.clone())?;
 
         // Clear any stale session first (e.g. a prior client that didn't tear
         // down cleanly) so launch doesn't 400 with "app already running". A
@@ -937,6 +951,7 @@ impl StreamSession {
             threads.push(std::thread::spawn(move || recv_loop(ctx)));
         }
 
+        claim.commit();
         Ok(Self {
             client,
             control,
@@ -1623,17 +1638,29 @@ mod tests {
     }
 
     #[test]
-    fn event_channel_admits_one_live_session_claim() {
+    fn event_channel_claim_is_permanent_once_committed() {
         let (tx, _rx) = event_channel_with_capacity(1);
         let claim = SessionClaim::acquire(tx.shared.clone()).expect("first claim");
         assert!(
             SessionClaim::acquire(tx.shared.clone()).is_err(),
-            "second live session on the same channel must be rejected"
+            "second session on the same channel must be rejected"
         );
         drop(claim);
         assert!(
             SessionClaim::acquire(tx.shared.clone()).is_ok(),
-            "released channel can be claimed again"
+            "uncommitted early-start claim release allows retry"
+        );
+
+        let mut committed = SessionClaim::acquire(tx.shared.clone()).expect("retry claim");
+        committed.commit();
+        assert!(
+            SessionClaim::acquire(tx.shared.clone()).is_err(),
+            "committed claim rejects a concurrent session"
+        );
+        drop(committed);
+        assert!(
+            SessionClaim::acquire(tx.shared.clone()).is_err(),
+            "committed claim remains permanently rejected after session drop"
         );
     }
 
