@@ -72,6 +72,19 @@ pub fn verify_cert_signature(
     ))
 }
 
+/// Whether an AlgorithmIdentifier's parameters are a UNIVERSAL primitive
+/// element with `expected_tag`. `Any::as_null`/`as_oid` ignore the tag class
+/// and constructed bit, so context-specific encodings (e.g. `85 00` for NULL)
+/// must be rejected explicitly.
+fn is_universal_primitive(
+    params: &x509_parser::asn1_rs::Any<'_>,
+    expected_tag: x509_parser::asn1_rs::Tag,
+) -> bool {
+    params.class() == x509_parser::asn1_rs::Class::Universal
+        && params.header.is_primitive()
+        && params.tag() == expected_tag
+}
+
 /// Whether the certificate's SubjectPublicKeyInfo algorithm matches the public
 /// key algorithm expected by a signature verification scheme. Without this
 /// check a valid signature scheme could be run against key bytes under a
@@ -80,31 +93,36 @@ fn spki_matches_public_key_alg(
     spki: &x509_parser::x509::SubjectPublicKeyInfo<'_>,
     public_key_alg: rustls_pki_types::AlgorithmIdentifier,
 ) -> bool {
+    algorithm_matches_public_key_alg(&spki.algorithm, public_key_alg)
+}
+
+fn algorithm_matches_public_key_alg(
+    algorithm: &x509_parser::x509::AlgorithmIdentifier<'_>,
+    public_key_alg: rustls_pki_types::AlgorithmIdentifier,
+) -> bool {
     use rustls_pki_types::alg_id;
+    use x509_parser::asn1_rs::Tag;
     use x509_parser::oid_registry::{
         OID_EC_P256, OID_KEY_TYPE_EC_PUBLIC_KEY, OID_NIST_EC_P384, OID_PKCS1_RSAENCRYPTION,
     };
 
     if public_key_alg == alg_id::RSA_ENCRYPTION {
-        spki.algorithm.algorithm == OID_PKCS1_RSAENCRYPTION
-            && spki
-                .algorithm
-                .parameters
-                .as_ref()
-                .is_none_or(|params| params.as_null().is_ok())
+        algorithm.algorithm == OID_PKCS1_RSAENCRYPTION
+            && algorithm.parameters.as_ref().is_none_or(|params| {
+                is_universal_primitive(params, Tag::Null) && params.as_null().is_ok()
+            })
     } else if public_key_alg == alg_id::ECDSA_P256 || public_key_alg == alg_id::ECDSA_P384 {
         let expected_curve = if public_key_alg == alg_id::ECDSA_P256 {
             OID_EC_P256
         } else {
             OID_NIST_EC_P384
         };
-        spki.algorithm.algorithm == OID_KEY_TYPE_EC_PUBLIC_KEY
-            && spki
-                .algorithm
+        algorithm.algorithm == OID_KEY_TYPE_EC_PUBLIC_KEY
+            && algorithm
                 .parameters
                 .as_ref()
                 .and_then(|params| {
-                    (params.tag() == x509_parser::asn1_rs::Tag::Oid)
+                    is_universal_primitive(params, Tag::Oid)
                         .then(|| params.as_oid().ok())
                         .flatten()
                 })
@@ -232,5 +250,96 @@ mod tests {
             }
         }
         assert!(saw_rsa && saw_ec, "expected RSA and ECDSA P-256 candidates");
+    }
+
+    #[test]
+    fn spki_parameters_must_be_universal_primitive() {
+        use rustls_pki_types::alg_id;
+        use x509_parser::asn1_rs::{Any, Class, Header, Length, Oid, Tag};
+        use x509_parser::oid_registry::{OID_KEY_TYPE_EC_PUBLIC_KEY, OID_PKCS1_RSAENCRYPTION};
+        use x509_parser::x509::AlgorithmIdentifier;
+
+        fn param(
+            class: Class,
+            constructed: bool,
+            tag: Tag,
+            content: &'static [u8],
+        ) -> Any<'static> {
+            Any::new(
+                Header::new(class, constructed, tag, Length::Definite(content.len())),
+                content,
+            )
+        }
+
+        fn alg<'a>(oid: Oid<'a>, parameters: Option<Any<'a>>) -> AlgorithmIdentifier<'a> {
+            AlgorithmIdentifier {
+                algorithm: oid,
+                parameters,
+            }
+        }
+
+        const EMPTY: &[u8] = &[];
+        const P256_OID_CONTENT: &[u8] = &[0x2a, 0x86, 0x48, 0xce, 0x3d, 0x03, 0x01, 0x07];
+
+        // Universal primitive NULL is the valid rsaEncryption parameter.
+        let rsa_ok = alg(
+            OID_PKCS1_RSAENCRYPTION,
+            Some(param(Class::Universal, false, Tag::Null, EMPTY)),
+        );
+        assert!(algorithm_matches_public_key_alg(
+            &rsa_ok,
+            alg_id::RSA_ENCRYPTION
+        ));
+        // Absent params remain accepted for RSA (pre-existing compatibility).
+        assert!(algorithm_matches_public_key_alg(
+            &alg(OID_PKCS1_RSAENCRYPTION, None),
+            alg_id::RSA_ENCRYPTION
+        ));
+        // Context-specific [5] NULL (85 00) and constructed NULL must be rejected.
+        let rsa_ctx = alg(
+            OID_PKCS1_RSAENCRYPTION,
+            Some(param(Class::ContextSpecific, false, Tag::Null, EMPTY)),
+        );
+        assert!(!algorithm_matches_public_key_alg(
+            &rsa_ctx,
+            alg_id::RSA_ENCRYPTION
+        ));
+        let rsa_constructed = alg(
+            OID_PKCS1_RSAENCRYPTION,
+            Some(param(Class::Universal, true, Tag::Null, EMPTY)),
+        );
+        assert!(!algorithm_matches_public_key_alg(
+            &rsa_constructed,
+            alg_id::RSA_ENCRYPTION
+        ));
+
+        // Universal primitive OID is the valid EC parameter.
+        let ec_ok = alg(
+            OID_KEY_TYPE_EC_PUBLIC_KEY,
+            Some(param(Class::Universal, false, Tag::Oid, P256_OID_CONTENT)),
+        );
+        assert!(algorithm_matches_public_key_alg(&ec_ok, alg_id::ECDSA_P256));
+        // Context-specific OID and constructed OID encodings must be rejected.
+        let ec_ctx = alg(
+            OID_KEY_TYPE_EC_PUBLIC_KEY,
+            Some(param(
+                Class::ContextSpecific,
+                false,
+                Tag::Oid,
+                P256_OID_CONTENT,
+            )),
+        );
+        assert!(!algorithm_matches_public_key_alg(
+            &ec_ctx,
+            alg_id::ECDSA_P256
+        ));
+        let ec_constructed = alg(
+            OID_KEY_TYPE_EC_PUBLIC_KEY,
+            Some(param(Class::Universal, true, Tag::Oid, P256_OID_CONTENT)),
+        );
+        assert!(!algorithm_matches_public_key_alg(
+            &ec_constructed,
+            alg_id::ECDSA_P256
+        ));
     }
 }
