@@ -60,18 +60,18 @@ use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_NV12, DXGI_FORMAT_R8_UNORM, DXGI_SAMPLE_DESC,
 };
 use windows::Win32::Media::MediaFoundation::{
-    CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMFActivate, IMFDXGIBuffer,
-    IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFTransform, MFCreateDXGIDeviceManager,
-    MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample, MFMediaType_Video, MFShutdown,
-    MFStartup, MFTEnumEx, MFT_FRIENDLY_NAME_Attribute, MFVideoFormat_H264, MFVideoFormat_H264_ES,
-    MFVideoFormat_HEVC, MFVideoFormat_HEVC_ES, MFVideoFormat_NV12, MFVideoInterlace_Progressive,
-    MFSTARTUP_NOSOCKET, MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SORTANDFILTER,
-    MFT_MESSAGE_COMMAND_DRAIN, MFT_MESSAGE_NOTIFY_BEGIN_STREAMING,
-    MFT_MESSAGE_NOTIFY_END_OF_STREAM, MFT_MESSAGE_NOTIFY_START_OF_STREAM,
-    MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER, MFT_OUTPUT_STREAM_PROVIDES_SAMPLES,
-    MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT, MF_E_TRANSFORM_STREAM_CHANGE,
-    MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE, MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE,
-    MF_SA_D3D11_BINDFLAGS, MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT,
+    CODECAPI_AVLowLatencyMode, ICodecAPI, IMF2DBuffer, IMF2DBuffer2, IMFActivate, IMFDXGIBuffer,
+    IMFDXGIDeviceManager, IMFMediaType, IMFSample, IMFTransform, MF2DBuffer_LockFlags_Read,
+    MFCreateDXGIDeviceManager, MFCreateMediaType, MFCreateMemoryBuffer, MFCreateSample,
+    MFMediaType_Video, MFShutdown, MFStartup, MFTEnumEx, MFT_FRIENDLY_NAME_Attribute,
+    MFVideoFormat_H264, MFVideoFormat_H264_ES, MFVideoFormat_HEVC, MFVideoFormat_HEVC_ES,
+    MFVideoFormat_NV12, MFVideoInterlace_Progressive, MFSTARTUP_NOSOCKET,
+    MFT_CATEGORY_VIDEO_DECODER, MFT_ENUM_FLAG_SORTANDFILTER, MFT_MESSAGE_COMMAND_DRAIN,
+    MFT_MESSAGE_NOTIFY_BEGIN_STREAMING, MFT_MESSAGE_NOTIFY_END_OF_STREAM,
+    MFT_MESSAGE_NOTIFY_START_OF_STREAM, MFT_MESSAGE_SET_D3D_MANAGER, MFT_OUTPUT_DATA_BUFFER,
+    MFT_OUTPUT_STREAM_PROVIDES_SAMPLES, MFT_REGISTER_TYPE_INFO, MF_E_TRANSFORM_NEED_MORE_INPUT,
+    MF_E_TRANSFORM_STREAM_CHANGE, MF_LOW_LATENCY, MF_MT_FRAME_SIZE, MF_MT_INTERLACE_MODE,
+    MF_MT_MAJOR_TYPE, MF_MT_SUBTYPE, MF_SA_D3D11_BINDFLAGS, MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT,
     MF_SA_MINIMUM_OUTPUT_SAMPLE_COUNT_PROGRESSIVE, MF_VERSION,
 };
 use windows::Win32::System::Com::{CoInitializeEx, CoTaskMemFree, COINIT_MULTITHREADED};
@@ -592,12 +592,49 @@ impl MediaFoundationDecoder {
     }
 
     /// Copy a decoded NV12 surface into a portable [`VideoFrame`] (a
-    /// stride-preserving CPU readback via `IMF2DBuffer::Lock2D`).
+    /// stride-preserving CPU readback via `IMF2DBuffer2::Lock2DSize`, falling
+    /// back to `IMF2DBuffer::Lock2D` when the buffer lacks the safer interface).
     unsafe fn sample_to_frame(&mut self, sample: &IMFSample) -> Result<VideoFrame, DecodeError> {
         if self.zero_copy {
             return self.sample_to_frame_zerocopy(sample);
         }
         let buffer = sample.GetBufferByIndex(0).map_err(mferr)?;
+
+        if let Ok(two_d_size) = buffer.cast::<IMF2DBuffer2>() {
+            let mut scan0: *mut u8 = std::ptr::null_mut();
+            let mut pitch: i32 = 0;
+            let mut buffer_start: *mut u8 = std::ptr::null_mut();
+            let mut buffer_len: u32 = 0;
+            two_d_size
+                .Lock2DSize(
+                    MF2DBuffer_LockFlags_Read,
+                    &mut scan0,
+                    &mut pitch,
+                    &mut buffer_start,
+                    &mut buffer_len,
+                )
+                .map_err(mferr)?;
+            let validated = validate_lock2d(scan0, pitch, self.width, self.height).and_then(
+                |(stride, y_len, cbcr_len)| {
+                    let total_len = y_len.checked_add(cbcr_len).ok_or_else(|| {
+                        DecodeError::Failed("media foundation: output surface size overflow".into())
+                    })?;
+                    validate_locked_extent(scan0, buffer_start, buffer_len as usize, total_len)?;
+                    Ok((stride, y_len, cbcr_len))
+                },
+            );
+            let (stride, y_len, cbcr_len) = match validated {
+                Ok(valid) => valid,
+                Err(e) => {
+                    let _ = two_d_size.Unlock2D();
+                    return Err(e);
+                }
+            };
+            let frame = self.copy_locked_nv12(sample, scan0, stride, y_len, cbcr_len);
+            let _ = two_d_size.Unlock2D();
+            return Ok(frame);
+        }
+
         let two_d: IMF2DBuffer = buffer.cast().map_err(mferr)?;
         let mut scan0: *mut u8 = std::ptr::null_mut();
         let mut pitch: i32 = 0;
@@ -610,16 +647,28 @@ impl MediaFoundationDecoder {
                 return Err(e);
             }
         };
+        let frame = self.copy_locked_nv12(sample, scan0, stride, y_len, cbcr_len);
+        let _ = two_d.Unlock2D();
+        Ok(frame)
+    }
 
+    /// Copy an already-validated locked NV12 surface into CPU planes. The
+    /// caller must keep the lock held until this returns and then unlock.
+    unsafe fn copy_locked_nv12(
+        &self,
+        sample: &IMFSample,
+        scan0: *const u8,
+        stride: usize,
+        y_len: usize,
+        cbcr_len: usize,
+    ) -> VideoFrame {
         // NV12 in a single surface: Y plane (h rows), then interleaved CbCr
         // (h/2 rows), both at `stride`.
         let mut y = vec![0u8; y_len];
         std::ptr::copy_nonoverlapping(scan0, y.as_mut_ptr(), y_len);
         let mut cbcr = vec![0u8; cbcr_len];
         std::ptr::copy_nonoverlapping(scan0.add(y_len), cbcr.as_mut_ptr(), cbcr_len);
-        let _ = two_d.Unlock2D();
-
-        Ok(VideoFrame {
+        VideoFrame {
             width: self.width,
             height: self.height,
             format: PixelFormat::Nv12,
@@ -627,7 +676,7 @@ impl MediaFoundationDecoder {
             pts: sample_frame_index(sample),
             planes: vec![Plane::new(y, stride), Plane::new(cbcr, stride)],
             native_d3d11: None,
-        })
+        }
     }
 }
 
@@ -671,6 +720,46 @@ fn validate_lock2d(
         ));
     }
     Ok((stride, y_len, cbcr_len))
+}
+
+/// Validate that the bytes the CPU readback will touch (`scan0..scan0 + read_len`)
+/// lie inside the mapped buffer bounds reported by `IMF2DBuffer2::Lock2DSize`.
+fn validate_locked_extent(
+    scan0: *const u8,
+    buffer_start: *const u8,
+    buffer_len: usize,
+    read_len: usize,
+) -> Result<(), DecodeError> {
+    if scan0.is_null() || buffer_start.is_null() {
+        return Err(DecodeError::Failed(
+            "media foundation: locked surface bounds are null".into(),
+        ));
+    }
+    if buffer_len == 0 {
+        return Err(DecodeError::Failed(
+            "media foundation: locked surface buffer is empty".into(),
+        ));
+    }
+    let start = buffer_start as usize;
+    let end = start.checked_add(buffer_len).ok_or_else(|| {
+        DecodeError::Failed("media foundation: locked surface extent overflow".into())
+    })?;
+    let scan = scan0 as usize;
+    if scan < start || scan >= end {
+        return Err(DecodeError::Failed(format!(
+            "media foundation: scanline pointer {scan:#x} is outside locked buffer [{start:#x}, {end:#x})"
+        )));
+    }
+    let scan_end = scan.checked_add(read_len).ok_or_else(|| {
+        DecodeError::Failed("media foundation: locked surface read size overflow".into())
+    })?;
+    if scan_end > end {
+        return Err(DecodeError::Failed(format!(
+            "media foundation: readback ({read_len} bytes) exceeds locked buffer ({} bytes available)",
+            end - scan
+        )));
+    }
+    Ok(())
 }
 
 impl Decoder for MediaFoundationDecoder {
@@ -856,5 +945,23 @@ mod tests {
             validate_lock2d(ptr, 64, 16, 16).ok(),
             Some((64, 64 * 16, 64 * 8))
         );
+    }
+
+    #[test]
+    fn locked_extent_validation_rejects_out_of_bounds_readback() {
+        let start = 0x1000usize as *const u8;
+        let scan = 0x1010usize as *const u8;
+        let end = 0x1100usize as *const u8;
+
+        assert!(validate_locked_extent(std::ptr::null(), start, 0x100, 0x20).is_err());
+        assert!(validate_locked_extent(scan, std::ptr::null(), 0x100, 0x20).is_err());
+        assert!(validate_locked_extent(scan, start, 0, 0x20).is_err());
+        assert!(validate_locked_extent(0x0ff0usize as *const u8, start, 0x100, 0x20).is_err());
+        assert!(validate_locked_extent(end, start, 0x100, 0x20).is_err());
+        assert!(validate_locked_extent(0x10f0usize as *const u8, start, 0x100, 0x20).is_err());
+        assert!(validate_locked_extent(scan, start, usize::MAX, 0x20).is_err());
+
+        assert!(validate_locked_extent(scan, start, 0x100, 0x20).is_ok());
+        assert!(validate_locked_extent(start, start, 0x100, 0x100).is_ok());
     }
 }
