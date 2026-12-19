@@ -921,7 +921,7 @@ mod tests {
         use crate::input;
         use crate::launch::LaunchConfig;
         use crate::rtsp::AnnounceConfig;
-        use crate::session::StreamSession;
+        use crate::session::{event_channel, StreamSession};
         use std::time::Instant;
 
         let host = test_host();
@@ -930,7 +930,7 @@ mod tests {
         let desktop = apps.iter().find(|a| a.title == "Desktop").expect("Desktop");
         // Media datagrams are not needed here; keep the receiver alive so the
         // session's receive threads keep the return path pinged.
-        let (events_tx, _events_rx) = std::sync::mpsc::channel();
+        let (events_tx, _events_rx) = event_channel();
         let sess = StreamSession::start(
             client,
             &host,
