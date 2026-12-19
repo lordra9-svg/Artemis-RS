@@ -124,6 +124,7 @@ struct EventState {
     terminal_pending: bool,
     sender_count: usize,
     receiver_alive: bool,
+    session_claimed: bool,
 }
 
 impl EventState {
@@ -149,6 +150,33 @@ impl EventShared {
     fn clear_pending(&self) {
         let mut state = self.lock();
         state.terminal_pending = false;
+    }
+}
+
+/// Exclusive admission token for one live [`StreamSession`] on an event
+/// channel. Dropping the token (including early start errors) releases the
+/// channel claim for reuse only through a fresh session.
+struct SessionClaim {
+    shared: std::sync::Arc<EventShared>,
+}
+
+impl SessionClaim {
+    fn acquire(shared: std::sync::Arc<EventShared>) -> crate::Result<Self> {
+        let mut state = shared.lock();
+        if state.session_claimed {
+            return Err(crate::Error::Protocol(
+                "session event channel is already claimed by a live session".into(),
+            ));
+        }
+        state.session_claimed = true;
+        Ok(Self { shared })
+    }
+}
+
+impl Drop for SessionClaim {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        state.session_claimed = false;
     }
 }
 
@@ -328,10 +356,16 @@ impl EventReceiver {
 
 impl Drop for EventReceiver {
     fn drop(&mut self) {
-        let mut state = self.shared.lock();
-        state.receiver_alive = false;
-        state.terminal_pending = false;
-        state.terminal = None;
+        // Mark closed and detach queued buffers under the lock, then release
+        // them outside it so producers never wait on buffer destruction.
+        let media = {
+            let mut state = self.shared.lock();
+            state.receiver_alive = false;
+            state.terminal_pending = false;
+            state.terminal = None;
+            std::mem::take(&mut state.media)
+        };
+        drop(media);
     }
 }
 
@@ -344,6 +378,7 @@ fn event_channel_with_capacity(capacity: usize) -> (EventSender, EventReceiver) 
             terminal_pending: false,
             sender_count: 1,
             receiver_alive: true,
+            session_claimed: false,
         }),
         wake: std::sync::Condvar::new(),
     });
@@ -361,6 +396,9 @@ fn event_channel_with_capacity(capacity: usize) -> (EventSender, EventReceiver) 
 /// [`NetStats::dropped_media_packets`]); a terminal `Disconnected` event is
 /// recorded in a dedicated slot, wakes blocked receivers, and is delivered with
 /// priority without waiting for media capacity.
+///
+/// Each channel admits at most one live [`StreamSession`] at a time; pass a
+/// fresh channel to each `StreamSession::start` call.
 pub fn event_channel() -> (EventSender, EventReceiver) {
     event_channel_with_capacity(EVENT_QUEUE_CAPACITY)
 }
@@ -388,6 +426,31 @@ struct NetCounters {
     audio_packets: std::sync::atomic::AtomicU64,
     foreign_packets: std::sync::atomic::AtomicU64,
     dropped_media_packets: std::sync::atomic::AtomicU64,
+}
+
+/// A cheap, cloneable live view of a session's lock-free network counters.
+/// Lets callers capture consistent reset baselines and final shutdown stats.
+#[derive(Clone)]
+pub struct NetStatsHandle {
+    counters: std::sync::Arc<NetCounters>,
+    video_rcvbuf: usize,
+    audio_rcvbuf: usize,
+}
+
+impl NetStatsHandle {
+    /// Snapshot the live cumulative counters and granted receive-buffer sizes.
+    pub fn snapshot(&self) -> NetStats {
+        use std::sync::atomic::Ordering::Relaxed;
+        NetStats {
+            video_packets: self.counters.video_packets.load(Relaxed),
+            video_bytes: self.counters.video_bytes.load(Relaxed),
+            audio_packets: self.counters.audio_packets.load(Relaxed),
+            foreign_packets: self.counters.foreign_packets.load(Relaxed),
+            dropped_media_packets: self.counters.dropped_media_packets.load(Relaxed),
+            video_rcvbuf: self.video_rcvbuf,
+            audio_rcvbuf: self.audio_rcvbuf,
+        }
+    }
 }
 
 enum ControlCmd {
@@ -465,6 +528,8 @@ pub struct StreamSession {
     counters: std::sync::Arc<NetCounters>,
     terminal: std::sync::Arc<EventShared>,
     rcvbuf: (usize, usize),
+    halted: bool,
+    _claim: SessionClaim,
 }
 
 /// Bind a media socket on `port` (falling back to an ephemeral port if taken)
@@ -766,7 +831,8 @@ impl StreamSession {
     /// `client` must already be paired. `events` should be the sender from
     /// [`event_channel`]: media events are dropped non-blockingly when the queue
     /// is full, while a terminal control event uses its dedicated slot and
-    /// never waits for media capacity.
+    /// never waits for media capacity. Each event channel admits one live
+    /// session at a time; use a fresh [`event_channel`] for a new session.
     pub fn start(
         client: crate::launch::PairedClient,
         host: &str,
@@ -780,6 +846,8 @@ impl StreamSession {
         use std::sync::atomic::{AtomicBool, AtomicU32};
         use std::sync::{mpsc, Arc, Mutex};
         use std::time::Duration;
+
+        let claim = SessionClaim::acquire(events.shared.clone())?;
 
         // Clear any stale session first (e.g. a prior client that didn't tear
         // down cleanly) so launch doesn't 400 with "app already running". A
@@ -878,6 +946,8 @@ impl StreamSession {
             counters,
             terminal,
             rcvbuf: (video_rcvbuf, audio_rcvbuf),
+            halted: false,
+            _claim: claim,
         })
     }
 
@@ -893,23 +963,34 @@ impl StreamSession {
         recycle_into(&self.pool, buf);
     }
 
-    /// Network-side counters since the session started.
-    pub fn net_stats(&self) -> NetStats {
-        use std::sync::atomic::Ordering::Relaxed;
-        NetStats {
-            video_packets: self.counters.video_packets.load(Relaxed),
-            video_bytes: self.counters.video_bytes.load(Relaxed),
-            audio_packets: self.counters.audio_packets.load(Relaxed),
-            foreign_packets: self.counters.foreign_packets.load(Relaxed),
-            dropped_media_packets: self.counters.dropped_media_packets.load(Relaxed),
+    /// A cloneable live handle for reading this session's network counters
+    /// from another thread (e.g. for a consistent stats reset baseline).
+    pub fn net_handle(&self) -> NetStatsHandle {
+        NetStatsHandle {
+            counters: self.counters.clone(),
             video_rcvbuf: self.rcvbuf.0,
             audio_rcvbuf: self.rcvbuf.1,
         }
     }
-}
 
-impl Drop for StreamSession {
-    fn drop(&mut self) {
+    /// Network-side counters since the session started.
+    pub fn net_stats(&self) -> NetStats {
+        self.net_handle().snapshot()
+    }
+
+    /// Stop the media/control workers and local host session, returning the
+    /// final cumulative network counters after all workers have joined.
+    /// Idempotent; dropping a session also performs this shutdown.
+    pub fn shutdown(&mut self) -> NetStats {
+        self.halt();
+        self.net_stats()
+    }
+
+    fn halt(&mut self) {
+        if self.halted {
+            return;
+        }
+        self.halted = true;
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         self.terminal.clear_pending();
         let _ = self.control.tx.send(ControlCmd::Stop);
@@ -920,6 +1001,12 @@ impl Drop for StreamSession {
         let _ = self
             .client
             .cancel_with_timeout(std::time::Duration::from_secs(2));
+    }
+}
+
+impl Drop for StreamSession {
+    fn drop(&mut self) {
+        self.halt();
     }
 }
 
@@ -1533,6 +1620,61 @@ mod tests {
             Err(_) => panic!("blocked recv_timeout did not wake on sender drop"),
         }
         receiver.join().unwrap();
+    }
+
+    #[test]
+    fn event_channel_admits_one_live_session_claim() {
+        let (tx, _rx) = event_channel_with_capacity(1);
+        let claim = SessionClaim::acquire(tx.shared.clone()).expect("first claim");
+        assert!(
+            SessionClaim::acquire(tx.shared.clone()).is_err(),
+            "second live session on the same channel must be rejected"
+        );
+        drop(claim);
+        assert!(
+            SessionClaim::acquire(tx.shared.clone()).is_ok(),
+            "released channel can be claimed again"
+        );
+    }
+
+    #[test]
+    fn receiver_drop_with_queued_media_disconnects_sender() {
+        let (tx, rx) = event_channel_with_capacity(2);
+        tx.try_send(SessionEvent::Video {
+            at: Instant::now(),
+            data: vec![1, 2, 3],
+        })
+        .expect("queue media");
+        tx.try_send(SessionEvent::Audio {
+            at: Instant::now(),
+            data: vec![4, 5],
+        })
+        .expect("queue media");
+        drop(rx);
+        assert!(matches!(
+            tx.try_send(SessionEvent::Video {
+                at: Instant::now(),
+                data: vec![6],
+            }),
+            Err(mpsc::TrySendError::Disconnected(_))
+        ));
+    }
+
+    #[test]
+    fn net_stats_handle_snapshots_live_counters() {
+        let counters = Arc::new(NetCounters::default());
+        counters.video_packets.store(4, Ordering::Relaxed);
+        counters.dropped_media_packets.store(3, Ordering::Relaxed);
+        let handle = NetStatsHandle {
+            counters,
+            video_rcvbuf: 111,
+            audio_rcvbuf: 222,
+        };
+        let snap = handle.snapshot();
+        assert_eq!(snap.video_packets, 4);
+        assert_eq!(snap.dropped_media_packets, 3);
+        assert_eq!(snap.video_rcvbuf, 111);
+        assert_eq!(snap.audio_rcvbuf, 222);
     }
 
     #[test]

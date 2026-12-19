@@ -304,6 +304,9 @@ impl fmt::Display for ClientStats {
     }
 }
 
+/// Source of live cumulative network counters for the active session.
+type LiveNetSnapshot = Arc<dyn Fn() -> NetStats + Send + Sync>;
+
 /// Mutable measurement state shared between the pipeline and the embedder.
 struct StatsState {
     started: Instant,
@@ -318,6 +321,8 @@ struct StatsState {
     reassembly_base: ReassemblyStats,
     net: NetStats,
     net_base: NetStats,
+    /// Live counter source for capturing a consistent reset baseline.
+    live_net: Option<LiveNetSnapshot>,
     rtt: Duration,
     audio_dropped: u64,
     receive: LatencySeries,
@@ -349,6 +354,7 @@ impl StatsState {
             reassembly_base: ReassemblyStats::default(),
             net: NetStats::default(),
             net_base: NetStats::default(),
+            live_net: None,
             rtt: Duration::ZERO,
             audio_dropped: 0,
             receive: LatencySeries::new(),
@@ -365,9 +371,29 @@ impl StatsState {
         }
     }
 
+    fn set_live_net(&mut self, handle: session::NetStatsHandle) {
+        let snapshot: LiveNetSnapshot = Arc::new(move || handle.snapshot());
+        self.live_net = Some(snapshot);
+    }
+
+    fn publish_final_net(&mut self, net: NetStats) {
+        self.net = net;
+        self.live_net = None;
+    }
+
     fn reset(&mut self) {
         let (codec, resolution, rtt) = (self.codec, self.resolution, self.rtt);
-        let (reassembly, net) = (self.reassembly, self.net);
+        let (reassembly, live_net) = (self.reassembly, self.live_net.clone());
+        // Capture the live counter at the reset boundary, not the stale
+        // periodic-refresh sample, and use it for both current and baseline so
+        // post-reset drops count without offset/underflow.
+        let net = match &live_net {
+            Some(snapshot) => {
+                let snapshot: &(dyn Fn() -> NetStats + Send + Sync) = &**snapshot;
+                snapshot()
+            }
+            None => self.net,
+        };
         *self = Self::new();
         self.codec = codec;
         self.resolution = resolution;
@@ -376,6 +402,7 @@ impl StatsState {
         self.reassembly_base = reassembly;
         self.net = net;
         self.net_base = net;
+        self.live_net = live_net;
     }
 
     fn snapshot(&self) -> ClientStats {
@@ -817,7 +844,7 @@ impl Pipeline {
 
         let (launch_cfg, announce_cfg) = stream_configs(cfg);
         let (events_tx, events) = session::event_channel();
-        let sess = StreamSession::start(
+        let mut sess = StreamSession::start(
             client,
             &cfg.host,
             &app,
@@ -826,123 +853,136 @@ impl Pipeline {
             events_tx,
         )
         .map_err(|e| format!("session start: {e}"))?;
+        if let Ok(mut st) = self.stats.lock() {
+            st.set_live_net(sess.net_handle());
+        }
         let control = sess.control();
         let _ = self.control.set(control.clone());
 
-        let mut decoder = self.make_decoder(codec)?;
-        // Gate on keyframes: start at the first keyframe, and after a lost frame
-        // withhold everything that depends on it until the next keyframe.
-        let mut dep = Depacketizer::new(codec).gate_on_keyframes(true);
+        let outcome = (|| -> Result<(), String> {
+            let mut decoder = self.make_decoder(codec)?;
+            // Gate on keyframes: start at the first keyframe, and after a lost frame
+            // withhold everything that depends on it until the next keyframe.
+            let mut dep = Depacketizer::new(codec).gate_on_keyframes(true);
 
-        if let Ok(mut st) = self.stats.lock() {
-            st.reset();
-            st.codec = Some(codec);
-        }
-
-        let mut submitted: VecDeque<Submitted> = VecDeque::with_capacity(8);
-        let mut transit = TransitTracker::new();
-        let mut keyframes = KeyframeRequester::new(cfg.fps);
-        let mut consecutive_errors = 0u32;
-        let mut last_decoded: Option<u32> = None;
-        let mut loss_window = 0i32;
-        let mut last_loss_report = Instant::now();
-        let mut audio_dropped = 0u64;
-
-        loop {
-            if self.stop.load(Ordering::Acquire) {
-                return Ok(());
+            if let Ok(mut st) = self.stats.lock() {
+                st.reset();
+                st.codec = Some(codec);
             }
-            let event = match events.recv_timeout(IDLE_TICK) {
-                Ok(ev) => Some(ev),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("the stream ended".into());
+
+            let mut submitted: VecDeque<Submitted> = VecDeque::with_capacity(8);
+            let mut transit = TransitTracker::new();
+            let mut keyframes = KeyframeRequester::new(cfg.fps);
+            let mut consecutive_errors = 0u32;
+            let mut last_decoded: Option<u32> = None;
+            let mut loss_window = 0i32;
+            let mut last_loss_report = Instant::now();
+            let mut audio_dropped = 0u64;
+
+            loop {
+                if self.stop.load(Ordering::Acquire) {
+                    return Ok(());
                 }
-            };
-            match event {
-                Some(SessionEvent::Video { at, data }) => {
-                    let au = dep.push_at(&data, at);
-                    sess.recycle(data);
-                    if let Some(loss) = dep.take_loss() {
-                        loss_window = loss_window.saturating_add(loss.frames() as i32);
-                        keyframes.need();
+                let event = match events.recv_timeout(IDLE_TICK) {
+                    Ok(ev) => Some(ev),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("the stream ended".into());
                     }
-                    if let Some(au) = au {
-                        if au.is_keyframe {
-                            keyframes.satisfied();
+                };
+                match event {
+                    Some(SessionEvent::Video { at, data }) => {
+                        let au = dep.push_at(&data, at);
+                        sess.recycle(data);
+                        if let Some(loss) = dep.take_loss() {
+                            loss_window = loss_window.saturating_add(loss.frames() as i32);
+                            keyframes.need();
                         }
-                        let ok = self.decode(
-                            &mut *decoder,
-                            au,
-                            &mut submitted,
-                            &mut transit,
-                            &mut last_decoded,
-                        );
-                        match ok {
-                            DecodeOutcome::Published => {
-                                consecutive_errors = 0;
-                                if !self.notify.frame() {
-                                    return Ok(()); // embedder dropped the client
-                                }
+                        if let Some(au) = au {
+                            if au.is_keyframe {
+                                keyframes.satisfied();
                             }
-                            DecodeOutcome::NoOutput => consecutive_errors = 0,
-                            DecodeOutcome::Failed => {
-                                consecutive_errors += 1;
-                                if consecutive_errors >= DECODE_ERROR_STREAK {
-                                    // The decoder has lost its references: stop
-                                    // feeding it predicted frames and re-key.
-                                    dep.require_keyframe();
-                                    keyframes.need();
+                            let ok = self.decode(
+                                &mut *decoder,
+                                au,
+                                &mut submitted,
+                                &mut transit,
+                                &mut last_decoded,
+                            );
+                            match ok {
+                                DecodeOutcome::Published => {
                                     consecutive_errors = 0;
+                                    if !self.notify.frame() {
+                                        return Ok(()); // embedder dropped the client
+                                    }
+                                }
+                                DecodeOutcome::NoOutput => consecutive_errors = 0,
+                                DecodeOutcome::Failed => {
+                                    consecutive_errors += 1;
+                                    if consecutive_errors >= DECODE_ERROR_STREAK {
+                                        // The decoder has lost its references: stop
+                                        // feeding it predicted frames and re-key.
+                                        dep.require_keyframe();
+                                        keyframes.need();
+                                        consecutive_errors = 0;
+                                    }
                                 }
                             }
-                        }
-                    } else if dep.awaiting_keyframe() && dep.stats().frames_skipped > 0 {
-                        // Complete frames are being withheld: only a keyframe
-                        // gets the picture moving again.
-                        keyframes.need();
-                    }
-                }
-                Some(SessionEvent::Audio { data, .. }) => {
-                    if let Some(tx) = &self.audio_tx {
-                        match tx.try_send(data) {
-                            Ok(()) => {}
-                            Err(TrySendError::Full(_)) => audio_dropped += 1,
-                            Err(TrySendError::Disconnected(_)) => {}
+                        } else if dep.awaiting_keyframe() && dep.stats().frames_skipped > 0 {
+                            // Complete frames are being withheld: only a keyframe
+                            // gets the picture moving again.
+                            keyframes.need();
                         }
                     }
+                    Some(SessionEvent::Audio { data, .. }) => {
+                        if let Some(tx) = &self.audio_tx {
+                            match tx.try_send(data) {
+                                Ok(()) => {}
+                                Err(TrySendError::Full(_)) => audio_dropped += 1,
+                                Err(TrySendError::Disconnected(_)) => {}
+                            }
+                        }
+                    }
+                    Some(SessionEvent::Disconnected(why)) => return Err(why),
+                    None => {}
                 }
-                Some(SessionEvent::Disconnected(why)) => return Err(why),
-                None => {}
-            }
 
-            let now = Instant::now();
-            let rtt = control.rtt();
-            if keyframes.due(now, rtt) {
-                control.request_idr();
-                if let Ok(mut st) = self.stats.lock() {
-                    st.keyframe_requests += 1;
+                let now = Instant::now();
+                let rtt = control.rtt();
+                if keyframes.due(now, rtt) {
+                    control.request_idr();
+                    if let Ok(mut st) = self.stats.lock() {
+                        st.keyframe_requests += 1;
+                    }
+                }
+                // Periodic LOSS_STATS to the host (drives its link estimator) and a
+                // refresh of the cumulative counters the snapshot reads.
+                let since = now.saturating_duration_since(last_loss_report);
+                if since >= LOSS_REPORT_INTERVAL {
+                    control.send_loss_stats(
+                        loss_window,
+                        since.as_millis() as i32,
+                        last_decoded.unwrap_or(0) as i32,
+                    );
+                    loss_window = 0;
+                    last_loss_report = now;
+                    if let Ok(mut st) = self.stats.lock() {
+                        st.reassembly = dep.stats();
+                        st.net = sess.net_stats();
+                        st.rtt = rtt;
+                        st.audio_dropped = audio_dropped;
+                    }
                 }
             }
-            // Periodic LOSS_STATS to the host (drives its link estimator) and a
-            // refresh of the cumulative counters the snapshot reads.
-            let since = now.saturating_duration_since(last_loss_report);
-            if since >= LOSS_REPORT_INTERVAL {
-                control.send_loss_stats(
-                    loss_window,
-                    since.as_millis() as i32,
-                    last_decoded.unwrap_or(0) as i32,
-                );
-                loss_window = 0;
-                last_loss_report = now;
-                if let Ok(mut st) = self.stats.lock() {
-                    st.reassembly = dep.stats();
-                    st.net = sess.net_stats();
-                    st.rtt = rtt;
-                    st.audio_dropped = audio_dropped;
-                }
-            }
+        })();
+
+        // Wait for media/control workers to stop before reading final counters,
+        // then publish them before the caller can report Stopped.
+        let final_net = sess.shutdown();
+        if let Ok(mut st) = self.stats.lock() {
+            st.publish_final_net(final_net);
         }
+        outcome
     }
 
     /// Decode one access unit, publish the resulting frame, record its timeline.
@@ -1155,6 +1195,74 @@ mod tests {
         assert_eq!(snap.net.video_rcvbuf, 4096, "a size, not a counter");
         assert_eq!(snap.frames_decoded, 0);
         assert_eq!(snap.receive.count, 0);
+    }
+
+    #[test]
+    fn reset_uses_live_net_boundary_not_last_refresh() {
+        let live = Arc::new(Mutex::new(NetStats {
+            video_packets: 10,
+            dropped_media_packets: 5,
+            ..NetStats::default()
+        }));
+        let mut st = StatsState::new();
+        // Stale periodic-refresh sample: live counters were already higher.
+        st.net = NetStats {
+            video_packets: 7,
+            dropped_media_packets: 3,
+            ..NetStats::default()
+        };
+        {
+            let live = live.clone();
+            let snapshot: LiveNetSnapshot = Arc::new(move || *live.lock().unwrap());
+            st.live_net = Some(snapshot);
+        }
+        st.reset();
+        let at_reset = st.snapshot();
+        assert_eq!(at_reset.net.video_packets, 0);
+        assert_eq!(at_reset.net.dropped_media_packets, 0);
+        assert!(st.live_net.is_some(), "reset preserves the live source");
+
+        {
+            let mut live = live.lock().unwrap();
+            live.video_packets = 12;
+            live.dropped_media_packets = 9;
+        }
+        st.net = *live.lock().unwrap(); // next periodic refresh
+        let snap = st.snapshot();
+        assert_eq!(snap.net.video_packets, 2);
+        assert_eq!(snap.net.dropped_media_packets, 4);
+    }
+
+    #[test]
+    fn final_net_publish_after_worker_stop_keeps_last_drops() {
+        let live = Arc::new(Mutex::new(NetStats {
+            video_packets: 10,
+            dropped_media_packets: 5,
+            ..NetStats::default()
+        }));
+        let mut st = StatsState::new();
+        {
+            let live = live.clone();
+            let snapshot: LiveNetSnapshot = Arc::new(move || *live.lock().unwrap());
+            st.live_net = Some(snapshot);
+        }
+        st.reset(); // baseline 10 / 5
+                    // Last periodic refresh before shutdown saw 11 / 6.
+        st.net = NetStats {
+            video_packets: 11,
+            dropped_media_packets: 6,
+            ..NetStats::default()
+        };
+        // Final snapshot after media workers stopped captures teardown drops.
+        st.publish_final_net(NetStats {
+            video_packets: 15,
+            dropped_media_packets: 9,
+            ..NetStats::default()
+        });
+        assert!(st.live_net.is_none());
+        let snap = st.snapshot();
+        assert_eq!(snap.net.video_packets, 5);
+        assert_eq!(snap.net.dropped_media_packets, 4);
     }
 
     #[test]
