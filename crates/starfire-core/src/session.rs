@@ -939,14 +939,32 @@ impl StreamSession {
         {
             let (rtt, ev) = (rtt_us.clone(), events.clone());
             let connect_data = rs.control_connect_data;
-            threads.push(std::thread::spawn(move || {
-                control_loop(control_addr, connect_data, ready_tx, cmd_rx, rtt, ev)
-            }));
+            let spawned = std::thread::Builder::new()
+                .name("starfire-control".into())
+                .spawn(move || control_loop(control_addr, connect_data, ready_tx, cmd_rx, rtt, ev));
+            match spawned {
+                Ok(handle) => threads.push(handle),
+                Err(e) => {
+                    return Err(crate::Error::Protocol(format!("spawn control thread: {e}")));
+                }
+            }
         }
         match ready_rx.recv() {
             Ok(Ok(())) => {}
-            Ok(Err(e)) => return Err(e),
-            Err(_) => return Err(crate::Error::Protocol("control thread exited".into())),
+            Ok(Err(e)) => {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                for t in threads.drain(..) {
+                    let _ = t.join();
+                }
+                return Err(e);
+            }
+            Err(_) => {
+                stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                for t in threads.drain(..) {
+                    let _ = t.join();
+                }
+                return Err(crate::Error::Protocol("control thread exited".into()));
+            }
         }
         let control = ControlHandle { tx: cmd_tx, rtt_us };
 
@@ -970,7 +988,20 @@ impl StreamSession {
                 counters: counters.clone(),
                 stop: stop.clone(),
             };
-            threads.push(std::thread::spawn(move || recv_loop(ctx)));
+            let spawned = std::thread::Builder::new()
+                .name("starfire-media".into())
+                .spawn(move || recv_loop(ctx));
+            match spawned {
+                Ok(handle) => threads.push(handle),
+                Err(e) => {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    let _ = control.tx.send(ControlCmd::Stop);
+                    for t in threads.drain(..) {
+                        let _ = t.join();
+                    }
+                    return Err(crate::Error::Protocol(format!("spawn media thread: {e}")));
+                }
+            }
         }
 
         claim.commit();

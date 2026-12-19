@@ -371,14 +371,39 @@ impl StatsState {
         }
     }
 
+    fn install_live_net(&mut self, snapshot: LiveNetSnapshot) {
+        let initial = {
+            let snapshot: &(dyn Fn() -> NetStats + Send + Sync) = &*snapshot;
+            snapshot()
+        };
+        self.net = initial;
+        self.net_base = initial;
+        self.live_net = Some(snapshot);
+    }
+
     fn set_live_net(&mut self, handle: session::NetStatsHandle) {
         let snapshot: LiveNetSnapshot = Arc::new(move || handle.snapshot());
-        self.live_net = Some(snapshot);
+        self.install_live_net(snapshot);
     }
 
     fn publish_final_net(&mut self, net: NetStats) {
         self.net = net;
         self.live_net = None;
+    }
+
+    /// Reset the decoder-readiness window (elapsed, frames, reassembly, audio,
+    /// latency series) while preserving the network baseline/current snapshot
+    /// established when the live source was installed.
+    fn reset_for_start(&mut self) {
+        let (codec, resolution, rtt) = (self.codec, self.resolution, self.rtt);
+        let (net, net_base, live_net) = (self.net, self.net_base, self.live_net.clone());
+        *self = Self::new();
+        self.codec = codec;
+        self.resolution = resolution;
+        self.rtt = rtt;
+        self.net = net;
+        self.net_base = net_base;
+        self.live_net = live_net;
     }
 
     fn reset(&mut self) {
@@ -876,7 +901,7 @@ impl Pipeline {
             let mut dep = Depacketizer::new(codec).gate_on_keyframes(true);
 
             if let Ok(mut st) = self.stats.lock() {
-                st.reset();
+                st.reset_for_start();
                 st.codec = Some(codec);
             }
 
@@ -1205,6 +1230,65 @@ mod tests {
         assert_eq!(snap.net.video_rcvbuf, 4096, "a size, not a counter");
         assert_eq!(snap.frames_decoded, 0);
         assert_eq!(snap.receive.count, 0);
+    }
+
+    #[test]
+    fn start_reset_preserves_live_net_baseline_from_install() {
+        let live = Arc::new(Mutex::new(NetStats {
+            video_packets: 10,
+            dropped_media_packets: 5,
+            ..NetStats::default()
+        }));
+        let mut st = StatsState::new();
+        st.frames_decoded = 99;
+        st.audio_dropped = 4;
+        st.reassembly.frames_lost = 3;
+        {
+            let live = live.clone();
+            let snapshot: LiveNetSnapshot = Arc::new(move || *live.lock().unwrap());
+            st.install_live_net(snapshot);
+        }
+        // Baseline fixed at install (10 / 5), before any startup drops.
+        assert_eq!(st.snapshot().net.video_packets, 0);
+        assert_eq!(st.snapshot().net.dropped_media_packets, 0);
+
+        {
+            let mut live = live.lock().unwrap();
+            live.video_packets = 12;
+            live.dropped_media_packets = 7;
+        }
+        // Startup drops are visible before decoder readiness.
+        let before_start = st.snapshot();
+        assert_eq!(before_start.net.video_packets, 2);
+        assert_eq!(before_start.net.dropped_media_packets, 2);
+
+        st.reset_for_start();
+        let after_start = st.snapshot();
+        assert_eq!(after_start.frames_decoded, 0);
+        assert_eq!(after_start.audio_dropped, 0);
+        assert_eq!(after_start.reassembly.frames_lost, 0);
+        // Decoder-readiness reset keeps the install-time net baseline and
+        // still includes startup drops.
+        assert_eq!(after_start.net.video_packets, 2);
+        assert_eq!(after_start.net.dropped_media_packets, 2);
+
+        {
+            let mut live = live.lock().unwrap();
+            live.video_packets = 15;
+            live.dropped_media_packets = 9;
+        }
+        let later = st.snapshot();
+        assert_eq!(later.net.video_packets, 5);
+        assert_eq!(later.net.dropped_media_packets, 4);
+
+        st.publish_final_net(NetStats {
+            video_packets: 15,
+            dropped_media_packets: 9,
+            ..NetStats::default()
+        });
+        let final_snap = st.snapshot();
+        assert_eq!(final_snap.net.video_packets, 5);
+        assert_eq!(final_snap.net.dropped_media_packets, 4);
     }
 
     #[test]
