@@ -143,6 +143,8 @@ impl EventState {
 struct EventShared {
     state: std::sync::Mutex<EventState>,
     wake: std::sync::Condvar,
+    #[cfg(test)]
+    wait_hook: std::sync::Mutex<Option<std::sync::mpsc::Sender<()>>>,
 }
 
 impl EventShared {
@@ -165,10 +167,22 @@ impl EventShared {
         drop(media);
         self.wake.notify_all();
     }
+
+    #[cfg(test)]
+    fn notify_wait(&self) {
+        let mut hook = self.wait_hook.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some(tx) = hook.take() {
+            let _ = tx.send(());
+        }
+    }
 }
 
-/// Best-effort host `/cancel` cleanup for a started attempt that fails before
-/// a `StreamSession` is returned. Disarm on success to avoid double cancel.
+/// Best-effort host `/cancel` cleanup for a start attempt, armed around
+/// launch and startup. Post-launch startup failures have a confirmed armed host
+/// session; a launch error is unconfirmed (the host may have committed despite
+/// a client-side timeout/error). Both run cleanup cancel while the per-uniqueid
+/// startup lease is held; cancel errors are ignored and the original
+/// launch/start error is preserved. Disarm on success.
 struct StartupCancel<'a> {
     client: &'a crate::launch::PairedClient,
     armed: bool,
@@ -192,6 +206,53 @@ impl Drop for StartupCancel<'_> {
         if self.armed {
             let _ = self.client.cancel_with_timeout(CANCEL_TIMEOUT);
         }
+    }
+}
+
+fn startup_leases() -> &'static (
+    std::sync::Mutex<std::collections::HashSet<String>>,
+    std::sync::Condvar,
+) {
+    static LEASES: std::sync::OnceLock<(
+        std::sync::Mutex<std::collections::HashSet<String>>,
+        std::sync::Condvar,
+    )> = std::sync::OnceLock::new();
+    LEASES.get_or_init(|| {
+        (
+            std::sync::Mutex::new(std::collections::HashSet::new()),
+            std::sync::Condvar::new(),
+        )
+    })
+}
+
+/// Process-wide lease per paired-client uniqueid covering initial stale cancel,
+/// launch, and startup cleanup. Because cleanup `/cancel` identifies the client
+/// only by uniqueid, another attempt for the same paired identity must not
+/// launch until this attempt can no longer send its cleanup cancel.
+struct StartupLeaseGuard {
+    uniqueid: String,
+}
+
+impl StartupLeaseGuard {
+    fn acquire(uniqueid: &str) -> Self {
+        let (lock, wake) = startup_leases();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        while active.contains(uniqueid) {
+            active = wake.wait(active).unwrap_or_else(|e| e.into_inner());
+        }
+        active.insert(uniqueid.to_string());
+        Self {
+            uniqueid: uniqueid.to_string(),
+        }
+    }
+}
+
+impl Drop for StartupLeaseGuard {
+    fn drop(&mut self) {
+        let (lock, wake) = startup_leases();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        active.remove(&self.uniqueid);
+        wake.notify_all();
     }
 }
 
@@ -292,7 +353,8 @@ impl EventSender {
         if !state.receiver_alive {
             return Err(std::sync::mpsc::TrySendError::Disconnected(event));
         }
-        if state.terminal_pending || state.media.len() >= state.capacity {
+        if state.terminal.is_some() || state.terminal_pending || state.media.len() >= state.capacity
+        {
             return Err(std::sync::mpsc::TrySendError::Full(event));
         }
         state.media.push_back(event);
@@ -324,7 +386,8 @@ impl EventSender {
     }
 
     fn terminal_pending(&self) -> bool {
-        self.shared.lock().terminal_pending
+        let state = self.shared.lock();
+        state.terminal.is_some() || state.terminal_pending
     }
 
     fn clear_terminal_pending(&self) {
@@ -347,6 +410,15 @@ pub struct EventReceiver {
 }
 
 impl EventReceiver {
+    #[cfg(test)]
+    fn install_wait_hook(&self, tx: std::sync::mpsc::Sender<()>) {
+        *self
+            .shared
+            .wait_hook
+            .lock()
+            .unwrap_or_else(|e| e.into_inner()) = Some(tx);
+    }
+
     /// Receive without waiting for a new event (may briefly acquire the
     /// channel mutex); a pending terminal event is returned before media.
     pub fn try_recv(&self) -> Result<SessionEvent, std::sync::mpsc::TryRecvError> {
@@ -387,6 +459,8 @@ impl EventReceiver {
                     if now >= deadline {
                         return Err(std::sync::mpsc::RecvTimeoutError::Timeout);
                     }
+                    #[cfg(test)]
+                    self.shared.notify_wait();
                     let (guard, _) = self
                         .shared
                         .wake
@@ -395,6 +469,8 @@ impl EventReceiver {
                     state = guard;
                 }
                 None => {
+                    #[cfg(test)]
+                    self.shared.notify_wait();
                     state = self
                         .shared
                         .wake
@@ -419,6 +495,8 @@ impl EventReceiver {
             if state.sender_count == 0 {
                 return Err(std::sync::mpsc::RecvError);
             }
+            #[cfg(test)]
+            self.shared.notify_wait();
             state = self
                 .shared
                 .wake
@@ -455,6 +533,8 @@ fn event_channel_with_capacity(capacity: usize) -> (EventSender, EventReceiver) 
             session_claimed: false,
         }),
         wake: std::sync::Condvar::new(),
+        #[cfg(test)]
+        wait_hook: std::sync::Mutex::new(None),
     });
     (
         EventSender {
@@ -481,7 +561,9 @@ pub fn event_channel() -> (EventSender, EventReceiver) {
     event_channel_with_capacity(EVENT_QUEUE_CAPACITY)
 }
 
-/// Network-side counters for a session (exact, lock-free).
+/// Network-side counters for a session (lock-free). Live snapshots read each
+/// field from a separate relaxed atomic without taking the receive-path lock,
+/// so values can be at most one in-flight datagram apart.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NetStats {
     pub video_packets: u64,
@@ -517,6 +599,8 @@ pub struct NetStatsHandle {
 
 impl NetStatsHandle {
     /// Snapshot the live cumulative counters and granted receive-buffer sizes.
+    /// Fields are separate relaxed atomics, so a snapshot can mix values at
+    /// most one in-flight datagram apart without locking the receive hot path.
     pub fn snapshot(&self) -> NetStats {
         use std::sync::atomic::Ordering::Relaxed;
         NetStats {
@@ -529,6 +613,16 @@ impl NetStatsHandle {
             audio_rcvbuf: self.audio_rcvbuf,
         }
     }
+}
+
+/// Final local network counters plus the instant captured after media/control
+/// workers stopped and before best-effort host cancellation was requested.
+#[derive(Debug, Clone, Copy)]
+pub struct ShutdownNetStats {
+    /// Final cumulative local network counters after workers joined.
+    pub net: NetStats,
+    /// Instant captured after workers joined and before cancel was requested.
+    pub captured_at: std::time::Instant,
 }
 
 enum ControlCmd {
@@ -606,7 +700,8 @@ pub struct StreamSession {
     counters: std::sync::Arc<NetCounters>,
     terminal: std::sync::Arc<EventShared>,
     rcvbuf: (usize, usize),
-    halted: bool,
+    workers_stopped: bool,
+    cancel_requested: bool,
     _claim: SessionClaim,
 }
 
@@ -929,13 +1024,20 @@ impl StreamSession {
         use std::time::Duration;
 
         let mut claim = SessionClaim::acquire(events.shared.clone())?;
+        // Hold the per-uniqueid startup lease across stale cancel, launch, and
+        // cleanup: cleanup cancel is uniqueid-only and must not race a later
+        // attempt for the same paired identity.
+        let lease = StartupLeaseGuard::acquire(client.unique_id());
 
         // Clear any stale session first (e.g. a prior client that didn't tear
         // down cleanly) so launch doesn't 400 with "app already running". A
         // production client would `resume()` an owned session instead.
         let _ = client.cancel();
-        let session = client.launch(app_id, launch)?;
+        // Arm cleanup before launch: a launch error is unconfirmed (the host
+        // may have committed despite a client-side timeout/error), so cancel
+        // best-effort while still holding the lease; the original error wins.
         let mut startup_cancel = StartupCancel::new(&client);
+        let session = client.launch(app_id, launch)?;
         // The launch response's `rtsp_url` carries the HOST's own view of its
         // address — e.g. a VM's internal 192.168.122.x behind the box's NAT, which
         // the client can't reach. Reconnect RTSP at the address we actually dialed
@@ -1055,6 +1157,7 @@ impl StreamSession {
 
         startup_cancel.disarm();
         drop(startup_cancel);
+        drop(lease);
         claim.commit();
         Ok(Self {
             client,
@@ -1065,7 +1168,8 @@ impl StreamSession {
             counters,
             terminal,
             rcvbuf: (video_rcvbuf, audio_rcvbuf),
-            halted: false,
+            workers_stopped: false,
+            cancel_requested: false,
             _claim: claim,
         })
     }
@@ -1099,20 +1203,23 @@ impl StreamSession {
 
     /// Stop the media/control workers and request local host-session
     /// cancellation (best effort, bounded by one overall deadline), returning
-    /// the final cumulative local network counters after all workers have
-    /// joined. Cancellation errors/timeouts do not confirm that the host
-    /// stopped its session. Idempotent; dropping a session also performs this
-    /// shutdown.
-    pub fn shutdown(&mut self) -> NetStats {
-        self.halt();
-        self.net_stats()
+    /// the final cumulative local network counters captured after all workers
+    /// have joined and before cancellation begins. Cancellation errors/timeouts
+    /// do not confirm that the host stopped its session. Idempotent; dropping a
+    /// session also performs this shutdown.
+    pub fn shutdown(&mut self) -> ShutdownNetStats {
+        self.stop_workers();
+        let captured_at = std::time::Instant::now();
+        let net = self.net_stats();
+        self.cancel_host();
+        ShutdownNetStats { net, captured_at }
     }
 
-    fn halt(&mut self) {
-        if self.halted {
+    fn stop_workers(&mut self) {
+        if self.workers_stopped {
             return;
         }
-        self.halted = true;
+        self.workers_stopped = true;
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
         let _ = self.control.tx.send(ControlCmd::Stop);
         for t in self.threads.drain(..) {
@@ -1122,15 +1229,23 @@ impl StreamSession {
         // receive iteration drops/recycles media consistently; clear only once
         // no receive worker can enqueue again.
         self.terminal.clear_pending();
-        // Bounded: a host that has gone away must not hold teardown hostage.
-        // Best effort cancellation; the host's own state is not confirmed here.
+    }
+
+    fn cancel_host(&mut self) {
+        if self.cancel_requested {
+            return;
+        }
+        self.cancel_requested = true;
+        // Bounded overall deadline; best effort cancellation, host state is not
+        // confirmed here.
         let _ = self.client.cancel_with_timeout(CANCEL_TIMEOUT);
     }
 }
 
 impl Drop for StreamSession {
     fn drop(&mut self) {
-        self.halt();
+        self.stop_workers();
+        self.cancel_host();
     }
 }
 
@@ -1541,15 +1656,14 @@ mod tests {
         })
         .expect("fill media queue");
         let tx2 = tx.clone();
-        let sender = std::thread::spawn(move || send_control_event(&tx2, "host closed".into()));
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !sender.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(
-            sender.is_finished(),
-            "terminal send must not wait for a media slot"
-        );
+        let (done_tx, done_rx) = mpsc::channel();
+        let sender = std::thread::spawn(move || {
+            send_control_event(&tx2, "host closed".into());
+            let _ = done_tx.send(());
+        });
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("terminal send must not wait for a media slot");
         sender.join().unwrap();
         assert!(tx.terminal_pending(), "terminal remains pending until read");
 
@@ -1569,12 +1683,28 @@ mod tests {
         let (tx, rx) = event_channel_with_capacity(1);
         send_control_event(&tx, "pending".into());
         assert!(tx.terminal_pending());
-        tx.clear_terminal_pending(); // session stop clears suppression
-        assert!(!tx.terminal_pending());
+        tx.clear_terminal_pending(); // flag cleared, but reason still occupies slot
+        assert!(tx.terminal_pending());
+        let pool = Arc::new(Mutex::new(Vec::new()));
+        let counters = NetCounters::default();
+        let media = SessionEvent::Video {
+            at: Instant::now(),
+            data: vec![1],
+        };
+        assert_eq!(
+            try_send_media_event(&tx, media, &pool, &counters),
+            MediaSendResult::Dropped,
+            "unread terminal reason must continue suppressing media"
+        );
+        assert_eq!(counters.dropped_media_packets.load(Ordering::Relaxed), 1);
         match rx.try_recv() {
             Ok(SessionEvent::Disconnected(why)) => assert_eq!(why, "pending"),
             other => panic!("expected disconnect, got {other:?}"),
         }
+        assert!(
+            !tx.terminal_pending(),
+            "consuming reason clears suppression"
+        );
 
         let (tx, rx) = event_channel_with_capacity(1);
         send_control_event(&tx, "dropped receiver".into());
@@ -1605,17 +1735,14 @@ mod tests {
             })
             .expect("fill media queue");
         let tx2 = ev_tx.clone();
+        let (done_tx, done_rx) = mpsc::channel();
         let sender = std::thread::spawn(move || {
-            close_control_with_event(cmd_rx, &tx2, "control channel failed".into())
+            close_control_with_event(cmd_rx, &tx2, "control channel failed".into());
+            let _ = done_tx.send(());
         });
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !sender.is_finished() && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(1));
-        }
-        assert!(
-            sender.is_finished(),
-            "terminal failure must not wait for a media slot"
-        );
+        done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("terminal failure must not wait for a media slot");
         sender.join().unwrap();
         assert!(
             cmd_tx.send(ControlCmd::Send(vec![1])).is_err(),
@@ -1639,11 +1766,15 @@ mod tests {
     fn blocked_recv_wakes_on_terminal_record_empty_and_full_media_queue() {
         // Empty media queue: a receiver blocked in recv() wakes on terminal.
         let (tx, rx) = event_channel_with_capacity(1);
+        let (wait_tx, wait_rx) = mpsc::channel();
+        rx.install_wait_hook(wait_tx);
         let (done_tx, done_rx) = mpsc::channel();
         let receiver = std::thread::spawn(move || {
             let _ = done_tx.send(rx.recv().map_err(|_| "recv error"));
         });
-        std::thread::sleep(Duration::from_millis(20));
+        wait_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("receiver reached condvar wait");
         send_control_event(&tx, "wake empty".into());
         match done_rx.recv_timeout(Duration::from_secs(2)) {
             Ok(Ok(SessionEvent::Disconnected(why))) => assert_eq!(why, "wake empty"),
@@ -1670,12 +1801,16 @@ mod tests {
     #[test]
     fn blocked_recv_timeout_wakes_promptly_on_terminal_record() {
         let (tx, rx) = event_channel_with_capacity(1);
+        let (wait_tx, wait_rx) = mpsc::channel();
+        rx.install_wait_hook(wait_tx);
         let (done_tx, done_rx) = mpsc::channel();
         let receiver = std::thread::spawn(move || {
             let result = rx.recv_timeout(Duration::from_secs(5));
             let _ = done_tx.send(result);
         });
-        std::thread::sleep(Duration::from_millis(20));
+        wait_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("receiver reached condvar wait");
         send_control_event(&tx, "wake timeout".into());
         // If the 5 s recv_timeout slept instead of waking, this 2 s watchdog
         // would expire before the worker reports.
@@ -1712,11 +1847,15 @@ mod tests {
     #[test]
     fn sender_drop_wakes_blocked_receiver_as_disconnected() {
         let (tx, rx) = event_channel_with_capacity(1);
+        let (wait_tx, wait_rx) = mpsc::channel();
+        rx.install_wait_hook(wait_tx);
         let (done_tx, done_rx) = mpsc::channel();
         let receiver = std::thread::spawn(move || {
             let _ = done_tx.send(rx.recv().is_err());
         });
-        std::thread::sleep(Duration::from_millis(20));
+        wait_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("receiver reached condvar wait");
         drop(tx);
         match done_rx.recv_timeout(Duration::from_secs(2)) {
             Ok(true) => {}
@@ -1726,6 +1865,8 @@ mod tests {
         receiver.join().unwrap();
 
         let (tx, rx) = event_channel_with_capacity(1);
+        let (wait_tx, wait_rx) = mpsc::channel();
+        rx.install_wait_hook(wait_tx);
         let (done_tx, done_rx) = mpsc::channel();
         let receiver = std::thread::spawn(move || {
             let _ = done_tx.send(matches!(
@@ -1733,7 +1874,9 @@ mod tests {
                 Err(mpsc::RecvTimeoutError::Disconnected)
             ));
         });
-        std::thread::sleep(Duration::from_millis(20));
+        wait_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("receiver reached condvar wait");
         drop(tx);
         match done_rx.recv_timeout(Duration::from_secs(2)) {
             Ok(true) => {}
@@ -1876,6 +2019,32 @@ mod tests {
             other => panic!("expected fresh disconnect, got {other:?}"),
         }
         drop(retry);
+    }
+
+    #[test]
+    fn startup_lease_serializes_same_uniqueid() {
+        let id = "unit-test-startup-lease-id";
+        let first = StartupLeaseGuard::acquire(id);
+        let (started_tx, started_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let _ = started_tx.send(());
+            let second = StartupLeaseGuard::acquire(id);
+            let _ = ready_tx.send(());
+            drop(second);
+        });
+        started_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter started");
+        assert!(
+            ready_rx.try_recv().is_err(),
+            "second lease must wait while first is held"
+        );
+        drop(first);
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second lease acquired after first released");
+        waiter.join().unwrap();
     }
 
     #[test]

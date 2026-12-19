@@ -78,6 +78,11 @@ impl PairedClient {
         }
     }
 
+    /// Paired-client identity used in host `/cancel?uniqueid=...` requests.
+    pub(crate) fn unique_id(&self) -> &str {
+        &self.uniqueid
+    }
+
     fn get(&self, path: &str) -> crate::Result<crate::discovery::HttpResponse> {
         self.get_within(path, self.timeout)
     }

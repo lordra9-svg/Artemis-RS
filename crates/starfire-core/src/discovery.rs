@@ -117,9 +117,18 @@ pub(crate) fn connect_with_timeout(
 }
 
 /// Resolve and connect to every address within a caller-supplied overall
-/// deadline (so callers can share one budget across connect and later I/O).
+/// deadline (so callers can share one budget across resolution, connect, and
+/// later I/O). A stalled resolver thread is detached on timeout because the OS
+/// resolver call itself cannot be cancelled.
 pub(crate) fn connect_until(host: &str, port: u16, deadline: Instant) -> crate::Result<TcpStream> {
-    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    if Instant::now() >= deadline {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("timed out before resolving {host}:{port}"),
+        )
+        .into());
+    }
+    let addrs = resolve_until(host, port, deadline)?;
     if addrs.is_empty() {
         return Err(crate::Error::Protocol(format!(
             "could not resolve {host}:{port}"
@@ -128,6 +137,46 @@ pub(crate) fn connect_until(host: &str, port: u16, deadline: Instant) -> crate::
     Ok(try_connect_addrs(&addrs, deadline, |addr, remaining| {
         TcpStream::connect_timeout(&addr, remaining)
     })?)
+}
+
+fn resolve_until(host: &str, port: u16, deadline: Instant) -> crate::Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    let now = Instant::now();
+    if now >= deadline {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("timed out before resolving {host}:{port}"),
+        )
+        .into());
+    }
+    let remaining = deadline.saturating_duration_since(now);
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let host_owned = host.to_string();
+    std::thread::Builder::new()
+        .name("starfire-resolve".into())
+        .spawn(move || {
+            let result = (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .map(|it| it.collect::<Vec<_>>());
+            let _ = tx.send(result);
+        })
+        .map_err(crate::Error::from)?;
+    match rx.recv_timeout(remaining) {
+        Ok(Ok(addrs)) => Ok(addrs),
+        Ok(Err(e)) => Err(e.into()),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("hostname resolution timed out for {host}:{port}"),
+        )
+        .into()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("hostname resolution failed for {host}:{port}"),
+        )
+        .into()),
+    }
 }
 
 fn try_connect_addrs<T, F>(
@@ -493,6 +542,20 @@ mod tests {
         .unwrap_err();
         assert_eq!(calls, 0);
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn connect_until_rejects_expired_deadline_before_resolve() {
+        let err = connect_until(
+            "definitely-does-not-resolve.invalid",
+            1,
+            Instant::now() - Duration::from_millis(1),
+        )
+        .unwrap_err();
+        match err {
+            crate::Error::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::TimedOut),
+            other => panic!("expected timed-out io error, got {other:?}"),
+        }
     }
 
     #[test]

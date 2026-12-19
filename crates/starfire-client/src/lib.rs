@@ -200,6 +200,9 @@ pub struct ClientStats {
     /// Reassembly counters (FEC recoveries, lost / skipped frames, late packets).
     pub reassembly: ReassemblyStats,
     /// Socket-level counters and the receive-buffer sizes the OS granted.
+    /// Live snapshots read each field from separate relaxed atomics without
+    /// locking the receive hot path, so values can be at most one in-flight
+    /// datagram apart.
     pub net: NetStats,
     /// Control-channel round-trip time.
     pub rtt: Duration,
@@ -325,6 +328,8 @@ struct StatsState {
     net_base: NetStats,
     /// Start of the network bytes/bitrate window (installed source baseline).
     net_started: Instant,
+    /// Frozen final network window length after workers stop (before /cancel).
+    net_elapsed_final: Option<Duration>,
     /// Live counter source for capturing a consistent reset baseline.
     live_net: Option<LiveNetSnapshot>,
     rtt: Duration,
@@ -360,6 +365,7 @@ impl StatsState {
             net: NetStats::default(),
             net_base: NetStats::default(),
             net_started: now,
+            net_elapsed_final: None,
             live_net: None,
             rtt: Duration::ZERO,
             audio_dropped: 0,
@@ -386,6 +392,7 @@ impl StatsState {
         self.net = initial;
         self.net_base = initial;
         self.net_started = net_started;
+        self.net_elapsed_final = None;
         self.live_net = Some(snapshot);
     }
 
@@ -394,8 +401,13 @@ impl StatsState {
         self.install_live_net(snapshot);
     }
 
-    fn publish_final_net(&mut self, net: NetStats) {
-        self.net = net;
+    fn publish_final_net(&mut self, final_stats: session::ShutdownNetStats) {
+        self.net = final_stats.net;
+        self.net_elapsed_final = Some(
+            final_stats
+                .captured_at
+                .saturating_duration_since(self.net_started),
+        );
         self.live_net = None;
     }
 
@@ -460,9 +472,12 @@ impl StatsState {
             None => self.net,
         };
         let (n, nb) = (&net, &self.net_base);
+        let net_elapsed = self
+            .net_elapsed_final
+            .unwrap_or_else(|| self.net_started.elapsed());
         ClientStats {
             elapsed: self.started.elapsed(),
-            net_elapsed: self.net_started.elapsed(),
+            net_elapsed,
             codec: self.codec,
             resolution: self.resolution,
             frames_decoded: self.frames_decoded,
@@ -1031,9 +1046,9 @@ impl Pipeline {
 
         // Wait for media/control workers to stop before reading final counters,
         // then publish them before the caller can report Stopped.
-        let final_net = sess.shutdown();
+        let final_stats = sess.shutdown();
         if let Ok(mut st) = self.stats.lock() {
-            st.publish_final_net(final_net);
+            st.publish_final_net(final_stats);
         }
         outcome
     }
@@ -1308,14 +1323,22 @@ mod tests {
         assert_eq!(later.net.video_packets, 5);
         assert_eq!(later.net.dropped_media_packets, 4);
 
-        st.publish_final_net(NetStats {
-            video_packets: 15,
-            dropped_media_packets: 9,
-            ..NetStats::default()
+        let captured_at = st.net_started + Duration::from_secs(1);
+        st.publish_final_net(session::ShutdownNetStats {
+            net: NetStats {
+                video_packets: 15,
+                dropped_media_packets: 9,
+                ..NetStats::default()
+            },
+            captured_at,
         });
         let final_snap = st.snapshot();
         assert_eq!(final_snap.net.video_packets, 5);
         assert_eq!(final_snap.net.dropped_media_packets, 4);
+        assert!(
+            final_snap.net_elapsed >= Duration::from_millis(999)
+                && final_snap.net_elapsed <= Duration::from_millis(1001)
+        );
     }
 
     #[test]
@@ -1380,11 +1403,18 @@ mod tests {
             dropped_media_packets: 6,
             ..NetStats::default()
         };
-        // Final snapshot after media workers stopped captures teardown drops.
-        st.publish_final_net(NetStats {
-            video_packets: 15,
-            dropped_media_packets: 9,
-            ..NetStats::default()
+        // Final snapshot after media workers stopped captures teardown drops,
+        // with the network window frozen at worker-stop time (before /cancel).
+        let net_started = Instant::now() - Duration::from_secs(10);
+        st.net_started = net_started;
+        let captured_at = net_started + Duration::from_secs(2);
+        st.publish_final_net(session::ShutdownNetStats {
+            net: NetStats {
+                video_packets: 15,
+                dropped_media_packets: 9,
+                ..NetStats::default()
+            },
+            captured_at,
         });
         {
             let mut live = live.lock().unwrap();
@@ -1395,6 +1425,13 @@ mod tests {
         let snap = st.snapshot();
         assert_eq!(snap.net.video_packets, 5);
         assert_eq!(snap.net.dropped_media_packets, 4);
+        assert!(
+            snap.net_elapsed >= Duration::from_millis(1999)
+                && snap.net_elapsed <= Duration::from_millis(2001)
+        );
+        let again = st.snapshot();
+        assert_eq!(again.net_elapsed, snap.net_elapsed);
+        assert_eq!(again.mbps(), snap.mbps());
     }
 
     #[test]
