@@ -68,10 +68,10 @@ pub fn pair(
 /// queued behind the consumer shows up in the latency numbers instead of hiding.
 ///
 /// The queue is bounded: when it is full (or a terminal event is waiting for a
-/// slot), media events are dropped (newest first), counted, and reported via a
-/// rate-limited log emitted outside the receive threads, so a slow consumer
-/// cannot grow memory or block the receive threads. Terminal `Disconnected`
-/// events are retried with priority rather than dropped.
+/// slot), media events are dropped (newest first) and counted in the session
+/// counters (exposed via [`NetStats`]), so a slow consumer cannot grow memory
+/// or block the receive threads. Terminal `Disconnected` events are retried
+/// with priority rather than dropped.
 #[derive(Debug)]
 pub enum SessionEvent {
     /// One video datagram (RTP + NV header + shard).
@@ -112,14 +112,12 @@ const POOL_LIMIT: usize = 1024;
 /// Bounded session-event queue capacity: enough for a keyframe-sized burst
 /// while the consumer is briefly busy, without unbounded growth if it stalls.
 const EVENT_QUEUE_CAPACITY: usize = 4096;
-/// How often a receive thread reports media events dropped on a full queue.
-const EVENT_DROP_LOG_INTERVAL: std::time::Duration = std::time::Duration::from_secs(1);
 
 /// Create the bounded channel that carries [`SessionEvent`]s from a
 /// [`StreamSession`] to its consumer. Media events never block the receive
 /// threads: if the queue fills (or a terminal event is pending), the newest
-/// media event is dropped and counted; a rate-limited log is emitted from the
-/// control thread. Terminal control events are retried until delivered.
+/// media event is dropped and counted in [`NetStats::dropped_media_packets`].
+/// Terminal control events are retried until delivered.
 pub fn event_channel() -> (
     std::sync::mpsc::SyncSender<SessionEvent>,
     std::sync::mpsc::Receiver<SessionEvent>,
@@ -463,7 +461,6 @@ fn control_loop(
     events: std::sync::mpsc::SyncSender<SessionEvent>,
     stop_flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
     terminal_pending: std::sync::Arc<std::sync::atomic::AtomicBool>,
-    counters: std::sync::Arc<NetCounters>,
 ) {
     use crate::control::{ControlChannel, ControlEvent};
     use std::sync::atomic::Ordering;
@@ -497,8 +494,6 @@ fn control_loop(
     }
 
     let mut batch: Vec<Vec<u8>> = Vec::new();
-    let mut logged_drops = 0u64;
-    let mut last_drop_log = Instant::now() - EVENT_DROP_LOG_INTERVAL;
     loop {
         // Sleep until there is something to send, or the service tick.
         let mut stop = false;
@@ -527,10 +522,14 @@ fn control_loop(
         if !batch.is_empty() {
             for m in batch.drain(..) {
                 if let Err(e) = control.queue(0, &m) {
+                    let reason = format!("control send: {e}");
+                    // Release the local transport before waiting on the
+                    // consumer to drain a slot for the terminal event.
+                    drop(control);
                     return close_control_with_event(
                         rx,
                         &events,
-                        format!("control send: {e}"),
+                        reason,
                         &stop_flag,
                         &terminal_pending,
                     );
@@ -545,6 +544,9 @@ fn control_loop(
         loop {
             match control.poll() {
                 Ok(Some(ControlEvent::Disconnected)) => {
+                    // Release the local transport before waiting on the
+                    // consumer to drain a slot for the terminal event.
+                    drop(control);
                     return close_control_with_event(
                         rx,
                         &events,
@@ -556,24 +558,19 @@ fn control_loop(
                 Ok(Some(_)) => {}
                 Ok(None) => break,
                 Err(e) => {
+                    let reason = format!("control channel: {e}");
+                    // Release the local transport before waiting on the
+                    // consumer to drain a slot for the terminal event.
+                    drop(control);
                     return close_control_with_event(
                         rx,
                         &events,
-                        format!("control channel: {e}"),
+                        reason,
                         &stop_flag,
                         &terminal_pending,
                     );
                 }
             }
-        }
-        let dropped = counters.dropped_media_packets.load(Ordering::Relaxed);
-        if dropped != logged_drops && last_drop_log.elapsed() >= EVENT_DROP_LOG_INTERVAL {
-            eprintln!(
-                "[stream] event queue full: dropped {} media datagram(s) ({dropped} total)",
-                dropped - logged_drops
-            );
-            logged_drops = dropped;
-            last_drop_log = Instant::now();
         }
         rtt_us.store(
             control.rtt().as_micros().min(u32::MAX as u128) as u32,
@@ -654,12 +651,11 @@ impl StreamSession {
         let counters = Arc::new(NetCounters::default());
         let mut threads = Vec::with_capacity(3);
         {
-            let (rtt, ev, stop_flag, term, cnt) = (
+            let (rtt, ev, stop_flag, term) = (
                 rtt_us.clone(),
                 events.clone(),
                 stop.clone(),
                 terminal_pending.clone(),
-                counters.clone(),
             );
             let connect_data = rs.control_connect_data;
             threads.push(std::thread::spawn(move || {
@@ -672,7 +668,6 @@ impl StreamSession {
                     ev,
                     stop_flag,
                     term,
-                    cnt,
                 )
             }));
         }
@@ -682,16 +677,6 @@ impl StreamSession {
             Err(_) => return Err(crate::Error::Protocol("control thread exited".into())),
         }
         let control = ControlHandle { tx: cmd_tx, rtt_us };
-
-        eprintln!(
-            "[stream] video socket {:?} (host:{}, rcvbuf {} KB), audio socket {:?} (host:{}, rcvbuf {} KB)",
-            video.local_addr().ok(),
-            rs.ports.video_port,
-            video_rcvbuf / 1024,
-            audio.local_addr().ok(),
-            rs.ports.audio_port,
-            audio_rcvbuf / 1024,
-        );
 
         // Each socket pings its OWN stream's port with the same session payload:
         // the host routes each stream's RTP back to the source address+port of the
@@ -927,7 +912,7 @@ mod tests {
     fn datagrams_from_other_addresses_are_discarded() {
         let rig = Rig::new(b"");
         let Ok(stranger) = UdpSocket::bind((Ipv4Addr::new(127, 0, 0, 2), 0)) else {
-            eprintln!("skipped: 127.0.0.2 is not bindable on this OS");
+            // Skipped where the OS has only 127.0.0.1 configured.
             return;
         };
         stranger.send_to(b"injected", rig.client_addr).unwrap();
@@ -1023,7 +1008,6 @@ mod tests {
                 ev_tx,
                 Arc::new(AtomicBool::new(false)),
                 Arc::new(AtomicBool::new(false)),
-                Arc::new(NetCounters::default()),
             )
         });
         let outcome = ready_rx
