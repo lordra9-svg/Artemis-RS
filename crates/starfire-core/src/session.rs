@@ -72,7 +72,8 @@ pub fn pair(
 /// counters (exposed via [`NetStats`]), so a slow consumer cannot grow memory
 /// or block the receive threads. A terminal `Disconnected` event has a
 /// dedicated slot, is delivered with priority, and never waits for media
-/// capacity.
+/// capacity. Channel operations may briefly acquire the internal mutex, but
+/// never wait for queue capacity or receiver progress.
 #[derive(Debug)]
 pub enum SessionEvent {
     /// One video datagram (RTP + NV header + shard).
@@ -193,8 +194,10 @@ impl Drop for SessionClaim {
 }
 
 /// Producer side of the session event channel. Cloneable and `Send`; media
-/// enqueues are non-blocking and bounded; terminal events use the dedicated
-/// slot and complete immediately, waking any blocked receiver.
+/// enqueues are bounded and never wait for capacity or receiver progress;
+/// terminal events use the dedicated slot and complete without waiting for
+/// media capacity, waking any blocked receiver. Enqueue/record operations may
+/// briefly acquire the internal channel mutex.
 pub struct EventSender {
     shared: std::sync::Arc<EventShared>,
 }
@@ -224,18 +227,18 @@ impl Drop for EventSender {
 }
 
 impl EventSender {
-    /// Non-blocking send. A terminal `Disconnected` event goes to the
-    /// dedicated slot and completes immediately; media events use the bounded
-    /// queue and return `Full` when it is saturated or terminal is pending.
+    /// Non-blocking with respect to capacity and receiver progress (may
+    /// briefly acquire the channel mutex). A terminal `Disconnected` event
+    /// returns `Ok` only when its reason is actually recorded: `Full` if an
+    /// unread terminal reason already occupies the slot, or `Disconnected` if
+    /// the receiver is closed. Media events use the bounded queue and return
+    /// `Full` when it is saturated or terminal is pending.
     pub fn try_send(
         &self,
         event: SessionEvent,
     ) -> Result<(), std::sync::mpsc::TrySendError<SessionEvent>> {
         match event {
-            SessionEvent::Disconnected(reason) => {
-                self.record_terminal(reason);
-                Ok(())
-            }
+            SessionEvent::Disconnected(reason) => self.record_terminal(reason),
             event => self.try_send_media(event),
         }
     }
@@ -257,16 +260,26 @@ impl EventSender {
         Ok(())
     }
 
-    fn record_terminal(&self, reason: String) {
+    fn record_terminal(
+        &self,
+        reason: String,
+    ) -> Result<(), std::sync::mpsc::TrySendError<SessionEvent>> {
         let mut state = self.shared.lock();
-        if state.receiver_alive {
-            if state.terminal.is_none() {
-                state.terminal = Some(reason);
-            }
-            state.terminal_pending = true;
-            drop(state);
-            self.shared.wake.notify_all();
+        if !state.receiver_alive {
+            return Err(std::sync::mpsc::TrySendError::Disconnected(
+                SessionEvent::Disconnected(reason),
+            ));
         }
+        if state.terminal.is_some() {
+            return Err(std::sync::mpsc::TrySendError::Full(
+                SessionEvent::Disconnected(reason),
+            ));
+        }
+        state.terminal = Some(reason);
+        state.terminal_pending = true;
+        drop(state);
+        self.shared.wake.notify_all();
+        Ok(())
     }
 
     fn terminal_pending(&self) -> bool {
@@ -281,12 +294,16 @@ impl EventSender {
 /// Consumer side of the session event channel. A pending terminal
 /// `Disconnected` event is returned before queued media, and receivers blocked
 /// in `recv`/`recv_timeout` wake immediately when terminal is recorded.
+/// Channel operations may briefly acquire the internal mutex; `recv` and
+/// `recv_timeout` block only while waiting for an event, terminal reason, or
+/// sender close.
 pub struct EventReceiver {
     shared: std::sync::Arc<EventShared>,
 }
 
 impl EventReceiver {
-    /// Non-blocking receive; a pending terminal event is returned before media.
+    /// Receive without waiting for a new event (may briefly acquire the
+    /// channel mutex); a pending terminal event is returned before media.
     pub fn try_recv(&self) -> Result<SessionEvent, std::sync::mpsc::TryRecvError> {
         let mut state = self.shared.lock();
         if let Some(reason) = state.take_terminal() {
@@ -412,7 +429,9 @@ fn event_channel_with_capacity(capacity: usize) -> (EventSender, EventReceiver) 
 /// Each channel can back at most one started [`StreamSession`]: once a session
 /// actually starts, the channel stays permanently claimed. Pass a fresh
 /// channel to every `StreamSession::start` call; start attempts that fail before
-/// a session exists release their claim.
+/// a session exists release their claim. Enqueue/record/try-receive operations
+/// may briefly acquire the internal channel mutex but never wait for media
+/// capacity or receiver progress.
 pub fn event_channel() -> (EventSender, EventReceiver) {
     event_channel_with_capacity(EVENT_QUEUE_CAPACITY)
 }
@@ -710,8 +729,10 @@ fn try_send_media_event(
 /// Record a terminal event in the dedicated slot. Never waits for a media
 /// slot: the control worker can finish even with a saturated media queue and
 /// an idle receiver; a later receiver read yields the disconnect reason first.
+/// A prior unread terminal reason (or a closed receiver) is left untouched so
+/// control exit never overwrites the first reason or fails.
 fn send_control_event(events: &EventSender, reason: String) {
-    events.record_terminal(reason);
+    let _ = events.record_terminal(reason);
 }
 
 /// Drop the command-admission receiver (so `ControlHandle` senders start
@@ -994,9 +1015,11 @@ impl StreamSession {
         self.net_handle().snapshot()
     }
 
-    /// Stop the media/control workers and local host session, returning the
-    /// final cumulative network counters after all workers have joined.
-    /// Idempotent; dropping a session also performs this shutdown.
+    /// Stop the media/control workers and request local host-session
+    /// cancellation (best effort), returning the final cumulative local network
+    /// counters after all workers have joined. This does not confirm that the
+    /// host stopped its session. Idempotent; dropping a session also performs
+    /// this shutdown.
     pub fn shutdown(&mut self) -> NetStats {
         self.halt();
         self.net_stats()
@@ -1008,12 +1031,16 @@ impl StreamSession {
         }
         self.halted = true;
         self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        self.terminal.clear_pending();
         let _ = self.control.tx.send(ControlCmd::Stop);
         for t in self.threads.drain(..) {
             let _ = t.join();
         }
+        // Keep terminal suppression active through worker joins so an in-flight
+        // receive iteration drops/recycles media consistently; clear only once
+        // no receive worker can enqueue again.
+        self.terminal.clear_pending();
         // Bounded: a host that has gone away must not hold teardown hostage.
+        // Best effort cancellation; the host's own state is not confirmed here.
         let _ = self
             .client
             .cancel_with_timeout(std::time::Duration::from_secs(2));
@@ -1703,6 +1730,45 @@ mod tests {
         assert_eq!(snap.dropped_media_packets, 3);
         assert_eq!(snap.video_rcvbuf, 111);
         assert_eq!(snap.audio_rcvbuf, 222);
+    }
+
+    #[test]
+    fn public_terminal_send_reports_recorded_closed_and_occupied() {
+        let (tx, rx) = event_channel_with_capacity(1);
+        assert!(
+            tx.try_send(SessionEvent::Disconnected("first".into()))
+                .is_ok(),
+            "recording into an empty slot succeeds"
+        );
+        assert!(tx.terminal_pending());
+        assert!(matches!(
+            tx.try_send(SessionEvent::Disconnected("second".into())),
+            Err(mpsc::TrySendError::Full(SessionEvent::Disconnected(reason)))
+                if reason == "second"
+        ));
+        match rx.try_recv() {
+            Ok(SessionEvent::Disconnected(reason)) => assert_eq!(reason, "first"),
+            other => panic!("expected first disconnect, got {other:?}"),
+        }
+        assert!(!tx.terminal_pending(), "delivery clears pending");
+
+        drop(rx);
+        assert!(matches!(
+            tx.try_send(SessionEvent::Disconnected("after close".into())),
+            Err(mpsc::TrySendError::Disconnected(SessionEvent::Disconnected(reason)))
+                if reason == "after close"
+        ));
+    }
+
+    #[test]
+    fn control_terminal_send_preserves_first_reason() {
+        let (tx, rx) = event_channel_with_capacity(1);
+        send_control_event(&tx, "first".into());
+        send_control_event(&tx, "second".into());
+        match rx.try_recv() {
+            Ok(SessionEvent::Disconnected(reason)) => assert_eq!(reason, "first"),
+            other => panic!("expected first disconnect, got {other:?}"),
+        }
     }
 
     #[test]

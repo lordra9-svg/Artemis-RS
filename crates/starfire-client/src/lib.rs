@@ -407,7 +407,17 @@ impl StatsState {
 
     fn snapshot(&self) -> ClientStats {
         let (r, b) = (&self.reassembly, &self.reassembly_base);
-        let (n, nb) = (&self.net, &self.net_base);
+        // While a session is live, read its current cumulative counters so
+        // drops since the last periodic refresh are included. After shutdown
+        // the stored final sample is authoritative.
+        let net = match &self.live_net {
+            Some(snapshot) => {
+                let snapshot: &(dyn Fn() -> NetStats + Send + Sync) = &**snapshot;
+                snapshot()
+            }
+            None => self.net,
+        };
+        let (n, nb) = (&net, &self.net_base);
         ClientStats {
             elapsed: self.started.elapsed(),
             codec: self.codec,
@@ -1227,7 +1237,7 @@ mod tests {
             live.video_packets = 12;
             live.dropped_media_packets = 9;
         }
-        st.net = *live.lock().unwrap(); // next periodic refresh
+        // Snapshot reads live counters even before the next periodic refresh.
         let snap = st.snapshot();
         assert_eq!(snap.net.video_packets, 2);
         assert_eq!(snap.net.dropped_media_packets, 4);
@@ -1259,6 +1269,11 @@ mod tests {
             dropped_media_packets: 9,
             ..NetStats::default()
         });
+        {
+            let mut live = live.lock().unwrap();
+            live.video_packets = 99;
+            live.dropped_media_packets = 99;
+        }
         assert!(st.live_net.is_none());
         let snap = st.snapshot();
         assert_eq!(snap.net.video_packets, 5);
