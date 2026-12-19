@@ -82,6 +82,8 @@ impl PairedClient {
         self.get_within(path, self.timeout)
     }
 
+    /// Issue a request with `timeout` as one overall deadline across connect,
+    /// request write, TLS handshake, and response reads.
     fn get_within(
         &self,
         path: &str,
@@ -135,8 +137,10 @@ impl PairedClient {
         Ok(())
     }
 
-    /// `/cancel` with an explicit time limit — for teardown, where a host that
-    /// has gone away must not hold the caller for the full request timeout.
+    /// `/cancel` with one overall deadline covering connect, TLS handshake,
+    /// request write, and response read — for teardown, where a host that has
+    /// gone away must not hold the caller. An error means cancellation was not
+    /// confirmed (the host may still have the session).
     pub fn cancel_with_timeout(&self, timeout: Duration) -> crate::Result<()> {
         self.get_within(&format!("/cancel?uniqueid={}", self.uniqueid), timeout)?;
         Ok(())

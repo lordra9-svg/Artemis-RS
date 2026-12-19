@@ -7,9 +7,9 @@
 //!
 //! rustls with the `ring` provider; no global state (provider passed explicitly).
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use rustls::client::danger::{HandshakeSignatureValid, ServerCertVerified, ServerCertVerifier};
 use rustls::crypto::CryptoProvider;
@@ -66,7 +66,8 @@ impl HttpsClient {
         })
     }
 
-    /// Issue a one-shot `GET` over mTLS and read the full response.
+    /// Issue a one-shot `GET` over mTLS and read the full response. `timeout`
+    /// is one overall deadline spanning connect, request write, and all reads.
     pub fn get(
         &self,
         host: &str,
@@ -78,9 +79,9 @@ impl HttpsClient {
             .map_err(|e| crate::Error::Protocol(format!("invalid server name {host}: {e}")))?;
         let conn = ClientConnection::new(self.config.clone(), server_name).map_err(tls_err)?;
 
-        let sock = crate::discovery::connect_with_timeout(host, port, timeout)?;
-        sock.set_read_timeout(Some(timeout))?;
-        sock.set_write_timeout(Some(timeout))?;
+        let deadline = Instant::now() + timeout;
+        let sock = crate::discovery::connect_until(host, port, deadline)?;
+        let sock = DeadlineStream { sock, deadline };
         let mut tls = StreamOwned::new(conn, sock);
 
         let request = format!(
@@ -91,6 +92,52 @@ impl HttpsClient {
         // A peer that closes without close_notify surfaces as UnexpectedEof; that
         // is a normal end-of-response here, so keep whatever we read.
         read_http_response(&mut tls, true)
+    }
+}
+
+fn remaining_until(deadline: Instant, now: Instant) -> std::io::Result<Duration> {
+    if now >= deadline {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "request deadline exceeded",
+        ));
+    }
+    Ok(deadline.saturating_duration_since(now))
+}
+
+/// Socket wrapper that refreshes the OS read/write timeout with the remaining
+/// request budget before every operation, so connect + TLS + request/response
+/// share one overall deadline rather than per-call timeouts.
+struct DeadlineStream {
+    sock: std::net::TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        remaining_until(self.deadline, Instant::now())
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.remaining()?;
+        self.sock.set_read_timeout(Some(remaining))?;
+        self.sock.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.remaining()?;
+        self.sock.set_write_timeout(Some(remaining))?;
+        self.sock.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let remaining = self.remaining()?;
+        self.sock.set_write_timeout(Some(remaining))?;
+        self.sock.flush()
     }
 }
 
@@ -198,6 +245,24 @@ mod tests {
     #[test]
     fn cert_pem_to_der_rejects_empty() {
         assert!(cert_pem_to_der(b"not a pem").is_err());
+    }
+
+    #[test]
+    fn deadline_helper_rejects_expired_and_returns_remaining() {
+        let now = Instant::now();
+        let remaining =
+            remaining_until(now + Duration::from_secs(1), now).expect("future deadline");
+        assert!(remaining >= Duration::from_millis(900));
+        assert_eq!(
+            remaining_until(now, now).unwrap_err().kind(),
+            std::io::ErrorKind::TimedOut
+        );
+        assert_eq!(
+            remaining_until(now - Duration::from_millis(1), now)
+                .unwrap_err()
+                .kind(),
+            std::io::ErrorKind::TimedOut
+        );
     }
 
     #[test]

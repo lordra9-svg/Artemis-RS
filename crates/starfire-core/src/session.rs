@@ -111,6 +111,8 @@ const RECV_TICK: std::time::Duration = std::time::Duration::from_millis(50);
 const CONTROL_TICK: std::time::Duration = std::time::Duration::from_millis(2);
 /// Recycled datagram buffers kept for reuse.
 const POOL_LIMIT: usize = 1024;
+/// Overall timeout for best-effort host cancellation requests.
+const CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Bounded session-event queue capacity: enough for a keyframe-sized burst
 /// while the consumer is briefly busy, without unbounded growth if it stalls.
 const EVENT_QUEUE_CAPACITY: usize = 4096;
@@ -151,6 +153,45 @@ impl EventShared {
     fn clear_pending(&self) {
         let mut state = self.lock();
         state.terminal_pending = false;
+    }
+
+    fn discard_pending(&self) {
+        let media = {
+            let mut state = self.lock();
+            state.terminal = None;
+            state.terminal_pending = false;
+            std::mem::take(&mut state.media)
+        };
+        drop(media);
+        self.wake.notify_all();
+    }
+}
+
+/// Best-effort host `/cancel` cleanup for a started attempt that fails before
+/// a `StreamSession` is returned. Disarm on success to avoid double cancel.
+struct StartupCancel<'a> {
+    client: &'a crate::launch::PairedClient,
+    armed: bool,
+}
+
+impl<'a> StartupCancel<'a> {
+    fn new(client: &'a crate::launch::PairedClient) -> Self {
+        Self {
+            client,
+            armed: true,
+        }
+    }
+
+    fn disarm(&mut self) {
+        self.armed = false;
+    }
+}
+
+impl Drop for StartupCancel<'_> {
+    fn drop(&mut self) {
+        if self.armed {
+            let _ = self.client.cancel_with_timeout(CANCEL_TIMEOUT);
+        }
     }
 }
 
@@ -288,6 +329,10 @@ impl EventSender {
 
     fn clear_terminal_pending(&self) {
         self.shared.clear_pending();
+    }
+
+    fn discard_pending_events(&self) {
+        self.shared.discard_pending();
     }
 }
 
@@ -890,6 +935,7 @@ impl StreamSession {
         // production client would `resume()` an owned session instead.
         let _ = client.cancel();
         let session = client.launch(app_id, launch)?;
+        let mut startup_cancel = StartupCancel::new(&client);
         // The launch response's `rtsp_url` carries the HOST's own view of its
         // address — e.g. a VM's internal 192.168.122.x behind the box's NAT, which
         // the client can't reach. Reconnect RTSP at the address we actually dialed
@@ -956,6 +1002,7 @@ impl StreamSession {
                 for t in threads.drain(..) {
                     let _ = t.join();
                 }
+                events.discard_pending_events();
                 return Err(e);
             }
             Err(_) => {
@@ -963,6 +1010,7 @@ impl StreamSession {
                 for t in threads.drain(..) {
                     let _ = t.join();
                 }
+                events.discard_pending_events();
                 return Err(crate::Error::Protocol("control thread exited".into()));
             }
         }
@@ -999,11 +1047,14 @@ impl StreamSession {
                     for t in threads.drain(..) {
                         let _ = t.join();
                     }
+                    events.discard_pending_events();
                     return Err(crate::Error::Protocol(format!("spawn media thread: {e}")));
                 }
             }
         }
 
+        startup_cancel.disarm();
+        drop(startup_cancel);
         claim.commit();
         Ok(Self {
             client,
@@ -1047,10 +1098,11 @@ impl StreamSession {
     }
 
     /// Stop the media/control workers and request local host-session
-    /// cancellation (best effort), returning the final cumulative local network
-    /// counters after all workers have joined. This does not confirm that the
-    /// host stopped its session. Idempotent; dropping a session also performs
-    /// this shutdown.
+    /// cancellation (best effort, bounded by one overall deadline), returning
+    /// the final cumulative local network counters after all workers have
+    /// joined. Cancellation errors/timeouts do not confirm that the host
+    /// stopped its session. Idempotent; dropping a session also performs this
+    /// shutdown.
     pub fn shutdown(&mut self) -> NetStats {
         self.halt();
         self.net_stats()
@@ -1072,9 +1124,7 @@ impl StreamSession {
         self.terminal.clear_pending();
         // Bounded: a host that has gone away must not hold teardown hostage.
         // Best effort cancellation; the host's own state is not confirmed here.
-        let _ = self
-            .client
-            .cancel_with_timeout(std::time::Duration::from_secs(2));
+        let _ = self.client.cancel_with_timeout(CANCEL_TIMEOUT);
     }
 }
 
@@ -1350,7 +1400,7 @@ mod tests {
     fn full_queue_drops_newest_media_without_blocking_and_recycles_buffer() {
         let (tx, rx) = event_channel_with_capacity(1);
         let pool = Arc::new(Mutex::new(Vec::new()));
-        let counters = NetCounters::default();
+        let counters = Arc::new(NetCounters::default());
         let first = SessionEvent::Video {
             at: Instant::now(),
             data: b"first".to_vec(),
@@ -1359,19 +1409,27 @@ mod tests {
             try_send_media_event(&tx, first, &pool, &counters),
             MediaSendResult::Sent
         );
-        let second = SessionEvent::Audio {
-            at: Instant::now(),
-            data: b"dropped".to_vec(),
-        };
-        let start = Instant::now();
-        assert_eq!(
-            try_send_media_event(&tx, second, &pool, &counters),
-            MediaSendResult::Dropped
-        );
-        assert!(
-            start.elapsed() < Duration::from_millis(100),
-            "enqueue must not block on a full queue"
-        );
+
+        // Run the full-queue enqueue on a worker and require it to report
+        // while the receiver stays idle: waiting for capacity would hang.
+        let (done_tx, done_rx) = mpsc::channel();
+        let tx2 = tx.clone();
+        let pool2 = pool.clone();
+        let counters2 = counters.clone();
+        let worker = std::thread::spawn(move || {
+            let second = SessionEvent::Audio {
+                at: Instant::now(),
+                data: b"dropped".to_vec(),
+            };
+            let result = try_send_media_event(&tx2, second, &pool2, &counters2);
+            let _ = done_tx.send(result);
+        });
+        match done_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(MediaSendResult::Dropped) => {}
+            Ok(other) => panic!("expected Dropped while receiver idle, got {other:?}"),
+            Err(_) => panic!("enqueue did not return while receiver was idle"),
+        }
+        worker.join().unwrap();
         assert_eq!(
             counters.dropped_media_packets.load(Ordering::Relaxed),
             1,
@@ -1586,14 +1644,12 @@ mod tests {
             let _ = done_tx.send(rx.recv().map_err(|_| "recv error"));
         });
         std::thread::sleep(Duration::from_millis(20));
-        let start = Instant::now();
         send_control_event(&tx, "wake empty".into());
         match done_rx.recv_timeout(Duration::from_secs(2)) {
             Ok(Ok(SessionEvent::Disconnected(why))) => assert_eq!(why, "wake empty"),
             Ok(other) => panic!("expected disconnect, got {other:?}"),
             Err(_) => panic!("blocked recv did not wake on terminal record"),
         }
-        assert!(start.elapsed() < Duration::from_millis(500));
         receiver.join().unwrap();
 
         // Full media queue: terminal still takes priority promptly.
@@ -1616,25 +1672,18 @@ mod tests {
         let (tx, rx) = event_channel_with_capacity(1);
         let (done_tx, done_rx) = mpsc::channel();
         let receiver = std::thread::spawn(move || {
-            let start = Instant::now();
             let result = rx.recv_timeout(Duration::from_secs(5));
-            let _ = done_tx.send((result, start.elapsed()));
+            let _ = done_tx.send(result);
         });
         std::thread::sleep(Duration::from_millis(20));
-        let start = Instant::now();
         send_control_event(&tx, "wake timeout".into());
+        // If the 5 s recv_timeout slept instead of waking, this 2 s watchdog
+        // would expire before the worker reports.
         match done_rx.recv_timeout(Duration::from_secs(2)) {
-            Ok((Ok(SessionEvent::Disconnected(why)), elapsed)) => {
-                assert_eq!(why, "wake timeout");
-                assert!(
-                    elapsed < Duration::from_millis(500),
-                    "recv_timeout slept for {elapsed:?} instead of waking"
-                );
-            }
-            Ok(other) => panic!("expected disconnect, got {other:?}"),
+            Ok(Ok(SessionEvent::Disconnected(why))) => assert_eq!(why, "wake timeout"),
+            Ok(_) => panic!("expected disconnect from recv_timeout"),
             Err(_) => panic!("blocked recv_timeout did not wake on terminal record"),
         }
-        assert!(start.elapsed() < Duration::from_millis(500));
         receiver.join().unwrap();
     }
 
@@ -1668,14 +1717,12 @@ mod tests {
             let _ = done_tx.send(rx.recv().is_err());
         });
         std::thread::sleep(Duration::from_millis(20));
-        let start = Instant::now();
         drop(tx);
         match done_rx.recv_timeout(Duration::from_secs(2)) {
             Ok(true) => {}
             Ok(false) => panic!("expected disconnected error, got an event"),
             Err(_) => panic!("blocked recv did not wake on sender drop"),
         }
-        assert!(start.elapsed() < Duration::from_millis(500));
         receiver.join().unwrap();
 
         let (tx, rx) = event_channel_with_capacity(1);
@@ -1800,6 +1847,35 @@ mod tests {
             Ok(SessionEvent::Disconnected(reason)) => assert_eq!(reason, "first"),
             other => panic!("expected first disconnect, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn failed_start_discard_clears_media_and_terminal_before_retry() {
+        let (tx, rx) = event_channel_with_capacity(2);
+        let claim = SessionClaim::acquire(tx.shared.clone()).expect("startup claim");
+        tx.try_send(SessionEvent::Video {
+            at: Instant::now(),
+            data: vec![1, 2, 3],
+        })
+        .expect("queue failed-start media");
+        send_control_event(&tx, "stale terminal".into());
+        assert!(tx.terminal_pending());
+
+        tx.discard_pending_events();
+        assert!(!tx.terminal_pending());
+        assert!(
+            rx.try_recv().is_err(),
+            "failed-start media and terminal must be discarded"
+        );
+        drop(claim); // uncommitted failure releases the claim
+
+        let retry = SessionClaim::acquire(tx.shared.clone()).expect("retry claim");
+        send_control_event(&tx, "fresh terminal".into());
+        match rx.try_recv() {
+            Ok(SessionEvent::Disconnected(why)) => assert_eq!(why, "fresh terminal"),
+            other => panic!("expected fresh disconnect, got {other:?}"),
+        }
+        drop(retry);
     }
 
     #[test]

@@ -113,13 +113,18 @@ pub(crate) fn connect_with_timeout(
     port: u16,
     timeout: Duration,
 ) -> crate::Result<TcpStream> {
+    connect_until(host, port, Instant::now() + timeout)
+}
+
+/// Resolve and connect to every address within a caller-supplied overall
+/// deadline (so callers can share one budget across connect and later I/O).
+pub(crate) fn connect_until(host: &str, port: u16, deadline: Instant) -> crate::Result<TcpStream> {
     let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
     if addrs.is_empty() {
         return Err(crate::Error::Protocol(format!(
             "could not resolve {host}:{port}"
         )));
     }
-    let deadline = Instant::now() + timeout;
     Ok(try_connect_addrs(&addrs, deadline, |addr, remaining| {
         TcpStream::connect_timeout(&addr, remaining)
     })?)

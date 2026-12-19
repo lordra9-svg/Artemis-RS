@@ -184,6 +184,8 @@ pub enum ClientEvent {
 pub struct ClientStats {
     /// Time since the session began streaming (or since [`Client::reset_stats`]).
     pub elapsed: Duration,
+    /// Elapsed time in the current network-counter window (used by `mbps`).
+    pub net_elapsed: Duration,
     pub codec: Option<Codec>,
     /// Decoded frame size.
     pub resolution: (u32, u32),
@@ -235,9 +237,9 @@ impl ClientStats {
         }
     }
 
-    /// Received video bitrate in Mbit/s over the measurement window.
+    /// Received video bitrate in Mbit/s over the network-counter window.
     pub fn mbps(&self) -> f64 {
-        let secs = self.elapsed.as_secs_f64();
+        let secs = self.net_elapsed.as_secs_f64();
         if secs > 0.0 {
             self.net.video_bytes as f64 * 8.0 / secs / 1e6
         } else {
@@ -321,6 +323,8 @@ struct StatsState {
     reassembly_base: ReassemblyStats,
     net: NetStats,
     net_base: NetStats,
+    /// Start of the network bytes/bitrate window (installed source baseline).
+    net_started: Instant,
     /// Live counter source for capturing a consistent reset baseline.
     live_net: Option<LiveNetSnapshot>,
     rtt: Duration,
@@ -342,8 +346,9 @@ struct StatsState {
 
 impl StatsState {
     fn new() -> Self {
+        let now = Instant::now();
         Self {
-            started: Instant::now(),
+            started: now,
             codec: None,
             resolution: (0, 0),
             frames_decoded: 0,
@@ -354,6 +359,7 @@ impl StatsState {
             reassembly_base: ReassemblyStats::default(),
             net: NetStats::default(),
             net_base: NetStats::default(),
+            net_started: now,
             live_net: None,
             rtt: Duration::ZERO,
             audio_dropped: 0,
@@ -372,12 +378,14 @@ impl StatsState {
     }
 
     fn install_live_net(&mut self, snapshot: LiveNetSnapshot) {
+        let net_started = Instant::now();
         let initial = {
             let snapshot: &(dyn Fn() -> NetStats + Send + Sync) = &*snapshot;
             snapshot()
         };
         self.net = initial;
         self.net_base = initial;
+        self.net_started = net_started;
         self.live_net = Some(snapshot);
     }
 
@@ -393,25 +401,33 @@ impl StatsState {
 
     /// Reset the decoder-readiness window (elapsed, frames, reassembly, audio,
     /// latency series) while preserving the network baseline/current snapshot
-    /// established when the live source was installed.
+    /// and network-window timestamp established when the live source was
+    /// installed.
     fn reset_for_start(&mut self) {
         let (codec, resolution, rtt) = (self.codec, self.resolution, self.rtt);
-        let (net, net_base, live_net) = (self.net, self.net_base, self.live_net.clone());
+        let (net, net_base, net_started, live_net) = (
+            self.net,
+            self.net_base,
+            self.net_started,
+            self.live_net.clone(),
+        );
         *self = Self::new();
         self.codec = codec;
         self.resolution = resolution;
         self.rtt = rtt;
         self.net = net;
         self.net_base = net_base;
+        self.net_started = net_started;
         self.live_net = live_net;
     }
 
     fn reset(&mut self) {
         let (codec, resolution, rtt) = (self.codec, self.resolution, self.rtt);
         let (reassembly, live_net) = (self.reassembly, self.live_net.clone());
-        // Capture the live counter at the reset boundary, not the stale
-        // periodic-refresh sample, and use it for both current and baseline so
-        // post-reset drops count without offset/underflow.
+        // Capture the live counter and network timestamp together at the
+        // reset boundary, not the stale periodic-refresh sample, and use that
+        // snapshot for both current and baseline.
+        let net_started = Instant::now();
         let net = match &live_net {
             Some(snapshot) => {
                 let snapshot: &(dyn Fn() -> NetStats + Send + Sync) = &**snapshot;
@@ -427,6 +443,7 @@ impl StatsState {
         self.reassembly_base = reassembly;
         self.net = net;
         self.net_base = net;
+        self.net_started = net_started;
         self.live_net = live_net;
     }
 
@@ -445,6 +462,7 @@ impl StatsState {
         let (n, nb) = (&net, &self.net_base);
         ClientStats {
             elapsed: self.started.elapsed(),
+            net_elapsed: self.net_started.elapsed(),
             codec: self.codec,
             resolution: self.resolution,
             frames_decoded: self.frames_decoded,
@@ -1257,12 +1275,21 @@ mod tests {
             live.video_packets = 12;
             live.dropped_media_packets = 7;
         }
+        let preserved_net_started = Instant::now() - Duration::from_secs(5);
+        st.net_started = preserved_net_started;
+        let old_started = Instant::now() - Duration::from_secs(10);
+        st.started = old_started;
         // Startup drops are visible before decoder readiness.
         let before_start = st.snapshot();
         assert_eq!(before_start.net.video_packets, 2);
         assert_eq!(before_start.net.dropped_media_packets, 2);
 
         st.reset_for_start();
+        assert_eq!(
+            st.net_started, preserved_net_started,
+            "start reset preserves network window timestamp"
+        );
+        assert!(st.started > old_started, "decoder window elapsed resets");
         let after_start = st.snapshot();
         assert_eq!(after_start.frames_decoded, 0);
         assert_eq!(after_start.audio_dropped, 0);
@@ -1310,7 +1337,13 @@ mod tests {
             let snapshot: LiveNetSnapshot = Arc::new(move || *live.lock().unwrap());
             st.live_net = Some(snapshot);
         }
+        let old_started = Instant::now() - Duration::from_secs(10);
+        let old_net_started = Instant::now() - Duration::from_secs(5);
+        st.started = old_started;
+        st.net_started = old_net_started;
         st.reset();
+        assert!(st.started > old_started, "decoder window elapsed resets");
+        assert!(st.net_started > old_net_started, "network window resets");
         let at_reset = st.snapshot();
         assert_eq!(at_reset.net.video_packets, 0);
         assert_eq!(at_reset.net.dropped_media_packets, 0);
@@ -1362,6 +1395,23 @@ mod tests {
         let snap = st.snapshot();
         assert_eq!(snap.net.video_packets, 5);
         assert_eq!(snap.net.dropped_media_packets, 4);
+    }
+
+    #[test]
+    fn bitrate_uses_network_window_not_decoder_elapsed() {
+        let mut st = StatsState::new();
+        st.started = Instant::now() - Duration::from_secs(3600);
+        st.net_started = Instant::now() - Duration::from_secs(1);
+        st.net.video_bytes = 2_500_000;
+        let snap = st.snapshot();
+        assert!(snap.net_elapsed < snap.elapsed);
+        let expected = snap.net.video_bytes as f64 * 8.0 / snap.net_elapsed.as_secs_f64() / 1e6;
+        let old_from_elapsed = snap.net.video_bytes as f64 * 8.0 / snap.elapsed.as_secs_f64() / 1e6;
+        assert!((snap.mbps() - expected).abs() < 1e-9);
+        assert!(
+            snap.mbps() > old_from_elapsed * 3.0,
+            "Mbps must use the network window ({expected}), not decoder elapsed ({old_from_elapsed})"
+        );
     }
 
     #[test]
