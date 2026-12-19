@@ -114,83 +114,79 @@ const POOL_LIMIT: usize = 1024;
 /// while the consumer is briefly busy, without unbounded growth if it stalls.
 const EVENT_QUEUE_CAPACITY: usize = 4096;
 
-/// Shared state for the dedicated terminal-event slot. At most one
-/// `Disconnected` reason is retained; `pending` suppresses media enqueueing
-/// until the receiver takes it (cleared on delivery, receiver drop, or
-/// session teardown).
-struct TerminalSlot {
-    reason: std::sync::Mutex<Option<String>>,
-    pending: std::sync::atomic::AtomicBool,
-    receiver_alive: std::sync::atomic::AtomicBool,
+/// Shared state for the bounded media queue and the dedicated terminal slot.
+/// One mutex/condvar pair makes media enqueue, terminal record, sender drop,
+/// and receiver wait all participate in the same wakeup.
+struct EventState {
+    media: std::collections::VecDeque<SessionEvent>,
+    capacity: usize,
+    terminal: Option<String>,
+    terminal_pending: bool,
+    sender_count: usize,
+    receiver_alive: bool,
 }
 
-impl Default for TerminalSlot {
-    fn default() -> Self {
-        Self {
-            reason: std::sync::Mutex::new(None),
-            pending: std::sync::atomic::AtomicBool::new(false),
-            receiver_alive: std::sync::atomic::AtomicBool::new(true),
-        }
-    }
-}
-
-impl TerminalSlot {
-    fn record(&self, reason: String) {
-        let mut slot = self.reason.lock().unwrap_or_else(|e| e.into_inner());
-        if self
-            .receiver_alive
-            .load(std::sync::atomic::Ordering::Acquire)
-        {
-            if slot.is_none() {
-                *slot = Some(reason);
-            }
-            self.pending
-                .store(true, std::sync::atomic::Ordering::Release);
-        }
-    }
-
-    fn take(&self) -> Option<String> {
-        let mut slot = self.reason.lock().unwrap_or_else(|e| e.into_inner());
-        let reason = slot.take();
+impl EventState {
+    fn take_terminal(&mut self) -> Option<String> {
+        let reason = self.terminal.take();
         if reason.is_some() {
-            self.pending
-                .store(false, std::sync::atomic::Ordering::Release);
+            self.terminal_pending = false;
         }
         reason
     }
+}
+
+struct EventShared {
+    state: std::sync::Mutex<EventState>,
+    wake: std::sync::Condvar,
+}
+
+impl EventShared {
+    fn lock(&self) -> std::sync::MutexGuard<'_, EventState> {
+        self.state.lock().unwrap_or_else(|e| e.into_inner())
+    }
 
     fn clear_pending(&self) {
-        let _slot = self.reason.lock().unwrap_or_else(|e| e.into_inner());
-        self.pending
-            .store(false, std::sync::atomic::Ordering::Release);
-    }
-
-    fn detach_receiver(&self) {
-        let _slot = self.reason.lock().unwrap_or_else(|e| e.into_inner());
-        self.receiver_alive
-            .store(false, std::sync::atomic::Ordering::Release);
-        self.pending
-            .store(false, std::sync::atomic::Ordering::Release);
-    }
-
-    fn is_pending(&self) -> bool {
-        self.pending.load(std::sync::atomic::Ordering::Acquire)
+        let mut state = self.lock();
+        state.terminal_pending = false;
     }
 }
 
 /// Producer side of the session event channel. Cloneable and `Send`; media
 /// enqueues are non-blocking and bounded; terminal events use the dedicated
-/// slot and complete immediately.
-#[derive(Clone)]
+/// slot and complete immediately, waking any blocked receiver.
 pub struct EventSender {
-    media: std::sync::mpsc::SyncSender<SessionEvent>,
-    terminal: std::sync::Arc<TerminalSlot>,
+    shared: std::sync::Arc<EventShared>,
+}
+
+impl Clone for EventSender {
+    fn clone(&self) -> Self {
+        {
+            let mut state = self.shared.lock();
+            state.sender_count += 1;
+        }
+        Self {
+            shared: self.shared.clone(),
+        }
+    }
+}
+
+impl Drop for EventSender {
+    fn drop(&mut self) {
+        let mut state = self.shared.lock();
+        state.sender_count = state.sender_count.saturating_sub(1);
+        let last = state.sender_count == 0;
+        drop(state);
+        if last {
+            self.shared.wake.notify_all();
+        }
+    }
 }
 
 impl EventSender {
     /// Non-blocking send. A terminal `Disconnected` event goes to the
     /// dedicated slot and completes immediately; media events use the bounded
-    /// queue and return `Full` when it is saturated.
+    /// queue and return `Full` when it is saturated or terminal is pending.
     pub fn try_send(
         &self,
         event: SessionEvent,
@@ -200,74 +196,162 @@ impl EventSender {
                 self.record_terminal(reason);
                 Ok(())
             }
-            event => self.media.try_send(event),
+            event => self.try_send_media(event),
         }
     }
 
+    fn try_send_media(
+        &self,
+        event: SessionEvent,
+    ) -> Result<(), std::sync::mpsc::TrySendError<SessionEvent>> {
+        let mut state = self.shared.lock();
+        if !state.receiver_alive {
+            return Err(std::sync::mpsc::TrySendError::Disconnected(event));
+        }
+        if state.terminal_pending || state.media.len() >= state.capacity {
+            return Err(std::sync::mpsc::TrySendError::Full(event));
+        }
+        state.media.push_back(event);
+        drop(state);
+        self.shared.wake.notify_one();
+        Ok(())
+    }
+
     fn record_terminal(&self, reason: String) {
-        self.terminal.record(reason);
+        let mut state = self.shared.lock();
+        if state.receiver_alive {
+            if state.terminal.is_none() {
+                state.terminal = Some(reason);
+            }
+            state.terminal_pending = true;
+            drop(state);
+            self.shared.wake.notify_all();
+        }
     }
 
     fn terminal_pending(&self) -> bool {
-        self.terminal.is_pending()
+        self.shared.lock().terminal_pending
+    }
+
+    fn clear_terminal_pending(&self) {
+        self.shared.clear_pending();
     }
 }
 
 /// Consumer side of the session event channel. A pending terminal
-/// `Disconnected` event is returned before queued media.
+/// `Disconnected` event is returned before queued media, and receivers blocked
+/// in `recv`/`recv_timeout` wake immediately when terminal is recorded.
 pub struct EventReceiver {
-    media: std::sync::mpsc::Receiver<SessionEvent>,
-    terminal: std::sync::Arc<TerminalSlot>,
+    shared: std::sync::Arc<EventShared>,
 }
 
 impl EventReceiver {
     /// Non-blocking receive; a pending terminal event is returned before media.
     pub fn try_recv(&self) -> Result<SessionEvent, std::sync::mpsc::TryRecvError> {
-        if let Some(reason) = self.terminal.take() {
+        let mut state = self.shared.lock();
+        if let Some(reason) = state.take_terminal() {
             return Ok(SessionEvent::Disconnected(reason));
         }
-        self.media.try_recv()
+        if let Some(event) = state.media.pop_front() {
+            return Ok(event);
+        }
+        if state.sender_count == 0 {
+            return Err(std::sync::mpsc::TryRecvError::Disconnected);
+        }
+        Err(std::sync::mpsc::TryRecvError::Empty)
     }
 
     /// Blocking receive with timeout; a pending terminal event is returned
-    /// before media and never depends on a free media slot.
+    /// before media and wakes a waiting receiver immediately.
     pub fn recv_timeout(
         &self,
         timeout: std::time::Duration,
     ) -> Result<SessionEvent, std::sync::mpsc::RecvTimeoutError> {
-        if let Some(reason) = self.terminal.take() {
-            return Ok(SessionEvent::Disconnected(reason));
+        let deadline = std::time::Instant::now().checked_add(timeout);
+        let mut state = self.shared.lock();
+        loop {
+            if let Some(reason) = state.take_terminal() {
+                return Ok(SessionEvent::Disconnected(reason));
+            }
+            if let Some(event) = state.media.pop_front() {
+                return Ok(event);
+            }
+            if state.sender_count == 0 {
+                return Err(std::sync::mpsc::RecvTimeoutError::Disconnected);
+            }
+            match deadline {
+                Some(deadline) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return Err(std::sync::mpsc::RecvTimeoutError::Timeout);
+                    }
+                    let (guard, _) = self
+                        .shared
+                        .wake
+                        .wait_timeout(state, deadline - now)
+                        .unwrap_or_else(|e| e.into_inner());
+                    state = guard;
+                }
+                None => {
+                    state = self
+                        .shared
+                        .wake
+                        .wait(state)
+                        .unwrap_or_else(|e| e.into_inner());
+                }
+            }
         }
-        self.media.recv_timeout(timeout)
     }
 
-    /// Blocking receive; a pending terminal event is returned before media.
+    /// Blocking receive; a pending terminal event is returned before media and
+    /// wakes a waiting receiver immediately.
     pub fn recv(&self) -> Result<SessionEvent, std::sync::mpsc::RecvError> {
-        if let Some(reason) = self.terminal.take() {
-            return Ok(SessionEvent::Disconnected(reason));
+        let mut state = self.shared.lock();
+        loop {
+            if let Some(reason) = state.take_terminal() {
+                return Ok(SessionEvent::Disconnected(reason));
+            }
+            if let Some(event) = state.media.pop_front() {
+                return Ok(event);
+            }
+            if state.sender_count == 0 {
+                return Err(std::sync::mpsc::RecvError);
+            }
+            state = self
+                .shared
+                .wake
+                .wait(state)
+                .unwrap_or_else(|e| e.into_inner());
         }
-        self.media.recv()
     }
 }
 
 impl Drop for EventReceiver {
     fn drop(&mut self) {
-        self.terminal.detach_receiver();
+        let mut state = self.shared.lock();
+        state.receiver_alive = false;
+        state.terminal_pending = false;
+        state.terminal = None;
     }
 }
 
 fn event_channel_with_capacity(capacity: usize) -> (EventSender, EventReceiver) {
-    let (media, media_rx) = std::sync::mpsc::sync_channel(capacity);
-    let terminal = std::sync::Arc::new(TerminalSlot::default());
+    let shared = std::sync::Arc::new(EventShared {
+        state: std::sync::Mutex::new(EventState {
+            media: std::collections::VecDeque::new(),
+            capacity,
+            terminal: None,
+            terminal_pending: false,
+            sender_count: 1,
+            receiver_alive: true,
+        }),
+        wake: std::sync::Condvar::new(),
+    });
     (
         EventSender {
-            media,
-            terminal: terminal.clone(),
+            shared: shared.clone(),
         },
-        EventReceiver {
-            media: media_rx,
-            terminal,
-        },
+        EventReceiver { shared },
     )
 }
 
@@ -275,8 +359,8 @@ fn event_channel_with_capacity(capacity: usize) -> (EventSender, EventReceiver) 
 /// [`StreamSession`] to its consumer. Media events use the bounded queue and
 /// are dropped non-blockingly when it is full (counted in
 /// [`NetStats::dropped_media_packets`]); a terminal `Disconnected` event is
-/// recorded in a dedicated slot and delivered with priority without waiting
-/// for media capacity.
+/// recorded in a dedicated slot, wakes blocked receivers, and is delivered with
+/// priority without waiting for media capacity.
 pub fn event_channel() -> (EventSender, EventReceiver) {
     event_channel_with_capacity(EVENT_QUEUE_CAPACITY)
 }
@@ -379,7 +463,7 @@ pub struct StreamSession {
     threads: Vec<std::thread::JoinHandle<()>>,
     pool: std::sync::Arc<std::sync::Mutex<Vec<Vec<u8>>>>,
     counters: std::sync::Arc<NetCounters>,
-    terminal: std::sync::Arc<TerminalSlot>,
+    terminal: std::sync::Arc<EventShared>,
     rcvbuf: (usize, usize),
 }
 
@@ -529,16 +613,7 @@ fn try_send_media_event(
     pool: &std::sync::Mutex<Vec<Vec<u8>>>,
     counters: &NetCounters,
 ) -> MediaSendResult {
-    if events.terminal_pending() {
-        if let SessionEvent::Video { data, .. } | SessionEvent::Audio { data, .. } = event {
-            recycle_into(pool, data);
-        }
-        counters
-            .dropped_media_packets
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        return MediaSendResult::Dropped;
-    }
-    match events.media.try_send(event) {
+    match events.try_send_media(event) {
         Ok(()) => MediaSendResult::Sent,
         Err(std::sync::mpsc::TrySendError::Full(event)) => {
             if let SessionEvent::Video { data, .. } | SessionEvent::Audio { data, .. } = event {
@@ -754,7 +829,7 @@ impl StreamSession {
         let (ready_tx, ready_rx) = mpsc::sync_channel::<crate::Result<()>>(1);
         let rtt_us = Arc::new(AtomicU32::new(0));
         let stop = Arc::new(AtomicBool::new(false));
-        let terminal = events.terminal.clone();
+        let terminal = events.shared.clone();
         let counters = Arc::new(NetCounters::default());
         let mut threads = Vec::with_capacity(3);
         {
@@ -865,6 +940,7 @@ mod tests {
     /// One receive thread wired to loopback sockets standing in for the host.
     struct Rig {
         events: EventReceiver,
+        sender: EventSender,
         stop: Arc<AtomicBool>,
         thread: Option<std::thread::JoinHandle<()>>,
         pool: Arc<Mutex<Vec<Vec<u8>>>>,
@@ -889,6 +965,7 @@ mod tests {
             let (sock, rcvbuf) = bind_media(0, VIDEO_RCVBUF).unwrap();
             let client_addr = SocketAddr::from((lo, sock.local_addr().unwrap().port()));
             let (tx, events) = event_channel();
+            let sender = tx.clone();
             let stop = Arc::new(AtomicBool::new(false));
             let pool = Arc::new(Mutex::new(Vec::new()));
             let counters = Arc::new(NetCounters::default());
@@ -906,6 +983,7 @@ mod tests {
             let thread = Some(std::thread::spawn(move || recv_loop(ctx)));
             Self {
                 events,
+                sender,
                 stop,
                 thread,
                 pool,
@@ -1204,7 +1282,7 @@ mod tests {
     #[test]
     fn receive_thread_drops_media_while_terminal_pending_and_resumes_after() {
         let rig = Rig::new(b"");
-        rig.events.terminal.pending.store(true, Ordering::Release);
+        send_control_event(&rig.sender, "terminal".into());
         rig.host_video
             .send_to(b"suppressed", rig.client_addr)
             .unwrap();
@@ -1218,12 +1296,16 @@ mod tests {
             rig.counters.dropped_media_packets.load(Ordering::Relaxed),
             1
         );
+        match rig.events.try_recv() {
+            Ok(SessionEvent::Disconnected(why)) => assert_eq!(why, "terminal"),
+            other => panic!("expected disconnect, got {other:?}"),
+        }
+        assert!(!rig.sender.terminal_pending());
         assert!(
             rig.events.try_recv().is_err(),
             "suppressed media must not reach the consumer"
         );
 
-        rig.events.terminal.pending.store(false, Ordering::Release);
         rig.host_video.send_to(b"resumed", rig.client_addr).unwrap();
         match rig.next() {
             SessionEvent::Video { data, .. } => assert_eq!(data, b"resumed"),
@@ -1234,12 +1316,11 @@ mod tests {
     #[test]
     fn full_media_queue_terminal_send_finishes_without_receiver_progress() {
         let (tx, rx) = event_channel_with_capacity(1);
-        tx.media
-            .try_send(SessionEvent::Video {
-                at: Instant::now(),
-                data: vec![1],
-            })
-            .expect("fill media queue");
+        tx.try_send(SessionEvent::Video {
+            at: Instant::now(),
+            data: vec![1],
+        })
+        .expect("fill media queue");
         let tx2 = tx.clone();
         let sender = std::thread::spawn(move || send_control_event(&tx2, "host closed".into()));
         let deadline = Instant::now() + Duration::from_secs(2);
@@ -1269,7 +1350,7 @@ mod tests {
         let (tx, rx) = event_channel_with_capacity(1);
         send_control_event(&tx, "pending".into());
         assert!(tx.terminal_pending());
-        tx.terminal.clear_pending(); // session stop clears suppression
+        tx.clear_terminal_pending(); // session stop clears suppression
         assert!(!tx.terminal_pending());
         match rx.try_recv() {
             Ok(SessionEvent::Disconnected(why)) => assert_eq!(why, "pending"),
@@ -1299,7 +1380,6 @@ mod tests {
         let (cmd_tx, cmd_rx) = mpsc::channel::<ControlCmd>();
         let (ev_tx, ev_rx) = event_channel_with_capacity(1);
         ev_tx
-            .media
             .try_send(SessionEvent::Video {
                 at: Instant::now(),
                 data: vec![1],
@@ -1334,6 +1414,125 @@ mod tests {
             ev_rx.try_recv(),
             Ok(SessionEvent::Video { data, .. }) if data == vec![1u8]
         ));
+    }
+
+    #[test]
+    fn blocked_recv_wakes_on_terminal_record_empty_and_full_media_queue() {
+        // Empty media queue: a receiver blocked in recv() wakes on terminal.
+        let (tx, rx) = event_channel_with_capacity(1);
+        let (done_tx, done_rx) = mpsc::channel();
+        let receiver = std::thread::spawn(move || {
+            let _ = done_tx.send(rx.recv().map_err(|_| "recv error"));
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let start = Instant::now();
+        send_control_event(&tx, "wake empty".into());
+        match done_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(Ok(SessionEvent::Disconnected(why))) => assert_eq!(why, "wake empty"),
+            Ok(other) => panic!("expected disconnect, got {other:?}"),
+            Err(_) => panic!("blocked recv did not wake on terminal record"),
+        }
+        assert!(start.elapsed() < Duration::from_millis(500));
+        receiver.join().unwrap();
+
+        // Full media queue: terminal still takes priority promptly.
+        let (tx, rx) = event_channel_with_capacity(1);
+        tx.try_send(SessionEvent::Video {
+            at: Instant::now(),
+            data: vec![1],
+        })
+        .expect("fill media queue");
+        send_control_event(&tx, "wake full".into());
+        match rx.recv() {
+            Ok(SessionEvent::Disconnected(why)) => assert_eq!(why, "wake full"),
+            other => panic!("expected disconnect, got {other:?}"),
+        }
+        assert!(matches!(rx.try_recv(), Ok(SessionEvent::Video { .. })));
+    }
+
+    #[test]
+    fn blocked_recv_timeout_wakes_promptly_on_terminal_record() {
+        let (tx, rx) = event_channel_with_capacity(1);
+        let (done_tx, done_rx) = mpsc::channel();
+        let receiver = std::thread::spawn(move || {
+            let start = Instant::now();
+            let result = rx.recv_timeout(Duration::from_secs(5));
+            let _ = done_tx.send((result, start.elapsed()));
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let start = Instant::now();
+        send_control_event(&tx, "wake timeout".into());
+        match done_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok((Ok(SessionEvent::Disconnected(why)), elapsed)) => {
+                assert_eq!(why, "wake timeout");
+                assert!(
+                    elapsed < Duration::from_millis(500),
+                    "recv_timeout slept for {elapsed:?} instead of waking"
+                );
+            }
+            Ok(other) => panic!("expected disconnect, got {other:?}"),
+            Err(_) => panic!("blocked recv_timeout did not wake on terminal record"),
+        }
+        assert!(start.elapsed() < Duration::from_millis(500));
+        receiver.join().unwrap();
+    }
+
+    #[test]
+    fn terminal_reason_survives_sender_drop_with_full_media_queue() {
+        let (tx, rx) = event_channel_with_capacity(1);
+        tx.try_send(SessionEvent::Video {
+            at: Instant::now(),
+            data: vec![1],
+        })
+        .expect("fill media queue");
+        send_control_event(&tx, "final reason".into());
+        drop(tx);
+
+        match rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(SessionEvent::Disconnected(why)) => assert_eq!(why, "final reason"),
+            other => panic!("expected disconnect, got {other:?}"),
+        }
+        assert!(matches!(rx.try_recv(), Ok(SessionEvent::Video { .. })));
+        assert!(matches!(
+            rx.try_recv(),
+            Err(mpsc::TryRecvError::Disconnected)
+        ));
+    }
+
+    #[test]
+    fn sender_drop_wakes_blocked_receiver_as_disconnected() {
+        let (tx, rx) = event_channel_with_capacity(1);
+        let (done_tx, done_rx) = mpsc::channel();
+        let receiver = std::thread::spawn(move || {
+            let _ = done_tx.send(rx.recv().is_err());
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        let start = Instant::now();
+        drop(tx);
+        match done_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(true) => {}
+            Ok(false) => panic!("expected disconnected error, got an event"),
+            Err(_) => panic!("blocked recv did not wake on sender drop"),
+        }
+        assert!(start.elapsed() < Duration::from_millis(500));
+        receiver.join().unwrap();
+
+        let (tx, rx) = event_channel_with_capacity(1);
+        let (done_tx, done_rx) = mpsc::channel();
+        let receiver = std::thread::spawn(move || {
+            let _ = done_tx.send(matches!(
+                rx.recv_timeout(Duration::from_secs(5)),
+                Err(mpsc::RecvTimeoutError::Disconnected)
+            ));
+        });
+        std::thread::sleep(Duration::from_millis(20));
+        drop(tx);
+        match done_rx.recv_timeout(Duration::from_secs(2)) {
+            Ok(true) => {}
+            Ok(false) => panic!("expected disconnected error, got an event"),
+            Err(_) => panic!("blocked recv_timeout did not wake on sender drop"),
+        }
+        receiver.join().unwrap();
     }
 
     #[test]
