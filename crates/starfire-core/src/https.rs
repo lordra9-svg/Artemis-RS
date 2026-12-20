@@ -24,6 +24,41 @@ pub struct HttpsClient {
     config: Arc<ClientConfig>,
 }
 
+/// A failed HTTPS request together with whether the request bytes may have
+/// reached the host. Callers use this to tell a definite pre-write failure
+/// (name/TLS setup, connect, handshake) apart from an ambiguous post-write
+/// failure (request write started, response read failed), which matters for
+/// non-idempotent actions like `/launch` and stale-session `/cancel` cleanup.
+#[derive(Debug)]
+pub(crate) struct RequestFailure {
+    error: crate::Error,
+    request_written: bool,
+}
+
+impl RequestFailure {
+    pub(crate) fn not_sent(error: crate::Error) -> Self {
+        Self {
+            error,
+            request_written: false,
+        }
+    }
+
+    pub(crate) fn possibly_sent(error: crate::Error) -> Self {
+        Self {
+            error,
+            request_written: true,
+        }
+    }
+
+    pub(crate) fn was_request_written(&self) -> bool {
+        self.request_written
+    }
+
+    pub(crate) fn into_error(self) -> crate::Error {
+        self.error
+    }
+}
+
 impl HttpsClient {
     /// Build a client with TLS client auth from the identity PEMs. If
     /// `pinned_host_cert_der` is `Some`, the host must present exactly that leaf
@@ -82,15 +117,34 @@ impl HttpsClient {
         path: &str,
         timeout: Duration,
     ) -> crate::Result<HttpResponse> {
-        let server_name = ServerName::try_from(host.to_string())
-            .map_err(|e| crate::Error::Protocol(format!("invalid server name {host}: {e}")))?;
-        let conn = ClientConnection::new(self.config.clone(), server_name).map_err(tls_err)?;
+        self.get_with_phase(host, port, path, timeout)
+            .map_err(RequestFailure::into_error)
+    }
+
+    /// Like [`get`](Self::get), but preserves whether the failure happened
+    /// before or after the request write began so callers can tell a definite
+    /// non-send (connect/TLS/handshake failure) from an ambiguous outcome.
+    pub(crate) fn get_with_phase(
+        &self,
+        host: &str,
+        port: u16,
+        path: &str,
+        timeout: Duration,
+    ) -> std::result::Result<HttpResponse, RequestFailure> {
+        let server_name = ServerName::try_from(host.to_string()).map_err(|e| {
+            RequestFailure::not_sent(crate::Error::Protocol(format!(
+                "invalid server name {host}: {e}"
+            )))
+        })?;
+        let conn = ClientConnection::new(self.config.clone(), server_name)
+            .map_err(|e| RequestFailure::not_sent(tls_err(e)))?;
 
         let deadline = Instant::now() + timeout;
         let handshake_deadline = deadline
             .checked_sub(request_write_reserve(timeout))
             .unwrap_or(deadline);
-        let sock = crate::discovery::connect_until(host, port, handshake_deadline)?;
+        let sock = crate::discovery::connect_until(host, port, handshake_deadline)
+            .map_err(RequestFailure::not_sent)?;
         let sock = DeadlineStream {
             sock,
             deadline: handshake_deadline,
@@ -101,17 +155,21 @@ impl HttpsClient {
         // write and response read. `complete_io` can return `Ok` after partial
         // progress while still handshaking, so keep driving it until the
         // handshake actually finishes instead of extending the deadline early.
-        complete_tls_handshake(&mut tls.conn, &mut tls.sock, handshake_deadline)?;
+        complete_tls_handshake(&mut tls.conn, &mut tls.sock, handshake_deadline)
+            .map_err(|e| RequestFailure::not_sent(e.into()))?;
         tls.sock.deadline = deadline;
 
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: starfire\r\n\r\n"
         );
-        tls.write_all(request.as_bytes())?;
+        // From here on the host may have received the request; write or read
+        // errors are ambiguous rather than definite non-sends.
+        tls.write_all(request.as_bytes())
+            .map_err(|e| RequestFailure::possibly_sent(e.into()))?;
 
         // A peer that closes without close_notify surfaces as UnexpectedEof; that
         // is a normal end-of-response here, so keep whatever we read.
-        read_http_response(&mut tls, true)
+        read_http_response(&mut tls, true).map_err(RequestFailure::possibly_sent)
     }
 }
 
@@ -375,6 +433,29 @@ mod tests {
             .expect_err("blocked handshake must hit the handshake deadline");
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
         assert!(started.elapsed() < Duration::from_secs(2));
+    }
+
+    #[test]
+    fn pre_write_request_failure_is_marked_not_sent() {
+        let id = crate::pairing::ClientIdentity::generate("starfire-test").unwrap();
+        let https = HttpsClient::new(&id.cert_pem, &id.key_pem, None).unwrap();
+        let failure = https
+            .get_with_phase(
+                "invalid host name",
+                47984,
+                "/serverinfo",
+                Duration::from_secs(1),
+            )
+            .expect_err("invalid server name fails before connecting");
+        assert!(!failure.was_request_written());
+        assert!(failure
+            .into_error()
+            .to_string()
+            .contains("invalid server name"));
+        assert!(
+            RequestFailure::possibly_sent(crate::Error::Protocol("read failed".into()))
+                .was_request_written()
+        );
     }
 
     #[test]

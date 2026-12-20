@@ -232,20 +232,28 @@ impl Drop for StartupCancel<'_> {
 const STALE_CANCEL_ATTEMPTS: usize = 2;
 
 /// Retry the stale-session cancel a bounded number of times, stopping at the
-/// first success and returning the last error if every attempt fails.
-fn clear_stale_session_with(mut cancel: impl FnMut() -> crate::Result<()>) -> crate::Result<()> {
-    let mut result: crate::Result<()> = Ok(());
+/// first success or at the first failure after the request write began (the
+/// host may have applied that cancel, so retrying could stop a successor
+/// session launched by an outside caller), and returning the last error if no
+/// attempt succeeds.
+fn clear_stale_session_with(
+    mut cancel: impl FnMut() -> std::result::Result<(), crate::https::RequestFailure>,
+) -> std::result::Result<(), crate::https::RequestFailure> {
+    let mut result = Ok(());
     for _ in 0..STALE_CANCEL_ATTEMPTS {
         result = cancel();
-        if result.is_ok() {
-            break;
+        match &result {
+            Ok(()) => break,
+            Err(failure) if failure.was_request_written() => break,
+            Err(_) => {}
         }
     }
     result
 }
 
 fn clear_stale_session(client: &crate::launch::PairedClient) -> crate::Result<()> {
-    clear_stale_session_with(|| client.cancel())
+    clear_stale_session_with(|| client.cancel_attempt())
+        .map_err(crate::https::RequestFailure::into_error)
 }
 
 /// Preserve the launch error and, when the initial stale-session cancel could
@@ -2329,23 +2337,28 @@ mod tests {
 
     #[test]
     fn stale_session_cancel_retries_are_bounded() {
-        // Every attempt fails: at most STALE_CANCEL_ATTEMPTS are made and the
-        // last error is returned.
+        // Every pre-write failure: at most STALE_CANCEL_ATTEMPTS are made and
+        // the last error is returned.
         let mut calls = 0;
         let err = clear_stale_session_with(|| {
             calls += 1;
-            Err(crate::Error::Protocol(format!("cancel attempt {calls}")))
+            Err(crate::https::RequestFailure::not_sent(
+                crate::Error::Protocol(format!("cancel attempt {calls}")),
+            ))
         })
         .expect_err("all stale-cancel attempts must fail");
         assert_eq!(calls, STALE_CANCEL_ATTEMPTS);
-        assert!(err.to_string().contains("cancel attempt 2"));
+        assert!(err.into_error().to_string().contains("cancel attempt 2"));
 
-        // Recovery on retry stops immediately after success.
+        // Recovery on retry (previous attempt never sent the request) stops
+        // immediately after success.
         let mut calls = 0;
         let result = clear_stale_session_with(|| {
             calls += 1;
             if calls == 1 {
-                Err(crate::Error::Protocol("handshake missed deadline".into()))
+                Err(crate::https::RequestFailure::not_sent(
+                    crate::Error::Protocol("handshake missed deadline".into()),
+                ))
             } else {
                 Ok(())
             }
@@ -2361,6 +2374,42 @@ mod tests {
         });
         assert!(result.is_ok());
         assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn stale_session_cancel_does_not_retry_after_request_write() {
+        // If the request was sent, the host may have applied the cancel even
+        // though the response failed; retrying could cancel an outside
+        // caller's successor session for the same uniqueid.
+        let mut calls = 0;
+        let err = clear_stale_session_with(|| {
+            calls += 1;
+            Err(crate::https::RequestFailure::possibly_sent(
+                crate::Error::Protocol("response timed out".into()),
+            ))
+        })
+        .expect_err("post-write stale cancel is still reported as a failure");
+        assert_eq!(calls, 1, "must not retry after the request was written");
+        assert!(err.into_error().to_string().contains("response timed out"));
+
+        // Pre-write failure may retry, but a post-write failure on the retry
+        // stops further attempts.
+        let mut calls = 0;
+        let err = clear_stale_session_with(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(crate::https::RequestFailure::not_sent(
+                    crate::Error::Protocol("connect failed".into()),
+                ))
+            } else {
+                Err(crate::https::RequestFailure::possibly_sent(
+                    crate::Error::Protocol("read failed".into()),
+                ))
+            }
+        })
+        .expect_err("failed stale cancel is reported");
+        assert_eq!(calls, 2, "one pre-write retry, then stop after write");
+        assert!(err.into_error().to_string().contains("read failed"));
     }
 
     #[test]

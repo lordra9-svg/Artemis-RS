@@ -9,7 +9,7 @@
 use std::time::Duration;
 
 use crate::hex;
-use crate::https::HttpsClient;
+use crate::https::{HttpsClient, RequestFailure};
 use crate::pairing::crypto::random_bytes;
 use crate::serverinfo::ServerInfo;
 
@@ -66,11 +66,13 @@ pub struct Session {
 #[derive(Debug)]
 pub(crate) enum LaunchFailure {
     /// The host explicitly rejected the launch (non-200 protocol
-    /// `status_code`, or an HTTP 4xx response), or the request was never sent:
-    /// this attempt definitely did not commit a host session.
+    /// `status_code`, or an HTTP 4xx response), or the request was never sent
+    /// (connect/TLS/handshake failure before the request write): this attempt
+    /// definitely did not commit a host session.
     Rejected(crate::Error),
-    /// Transport/TLS/timeout, malformed/partial response, or a 200 response
-    /// without a session URL: the host may have committed a session.
+    /// Transport/TLS/timeout at or after the request write, malformed/partial
+    /// response, or a 200 response without a session URL: the host may have
+    /// committed a session.
     Unconfirmed(crate::Error),
 }
 
@@ -124,11 +126,21 @@ impl PairedClient {
         path: &str,
         timeout: Duration,
     ) -> crate::Result<crate::discovery::HttpResponse> {
-        let resp = self.https.get(&self.host, self.https_port, path, timeout)?;
+        self.get_within_classified(path, timeout)
+            .map_err(RequestFailure::into_error)
+    }
+
+    fn get_within_classified(
+        &self,
+        path: &str,
+        timeout: Duration,
+    ) -> std::result::Result<crate::discovery::HttpResponse, RequestFailure> {
+        let resp = self
+            .https
+            .get_with_phase(&self.host, self.https_port, path, timeout)?;
         if resp.status != 200 {
-            return Err(crate::Error::Protocol(format!(
-                "{path}: HTTP {}",
-                resp.status
+            return Err(RequestFailure::possibly_sent(crate::Error::Protocol(
+                format!("{path}: HTTP {}", resp.status),
             )));
         }
         Ok(resp)
@@ -166,8 +178,8 @@ impl PairedClient {
         let path = launch_query("/launch", &self.uniqueid, app_id, config, &rikey, rikey_id);
         let resp = self
             .https
-            .get(&self.host, self.https_port, &path, self.timeout)
-            .map_err(LaunchFailure::Unconfirmed)?;
+            .get_with_phase(&self.host, self.https_port, &path, self.timeout)
+            .map_err(launch_transport_failure)?;
         if resp.status != 200 {
             return Err(launch_http_failure(&path, resp.status));
         }
@@ -187,6 +199,14 @@ impl PairedClient {
     /// `/cancel` — terminate the running session.
     pub fn cancel(&self) -> crate::Result<()> {
         self.get(&format!("/cancel?uniqueid={}", self.uniqueid))?;
+        Ok(())
+    }
+
+    /// `/cancel` attempt for startup stale-session cleanup that preserves
+    /// whether the request was definitely not sent, so only pre-write failures
+    /// are retried.
+    pub(crate) fn cancel_attempt(&self) -> std::result::Result<(), RequestFailure> {
+        self.get_within_classified(&format!("/cancel?uniqueid={}", self.uniqueid), self.timeout)?;
         Ok(())
     }
 
@@ -225,6 +245,17 @@ fn launch_query(
         surround = config.surround_audio_info,
         hdr = u8::from(config.hdr),
     )
+}
+
+/// Classify a transport failure from `/launch`: a pre-write connect/TLS/
+/// handshake failure definitely did not reach the host, so it is a rejection;
+/// anything once the request write began leaves the outcome unconfirmed.
+fn launch_transport_failure(failure: RequestFailure) -> LaunchFailure {
+    if failure.was_request_written() {
+        LaunchFailure::Unconfirmed(failure.into_error())
+    } else {
+        LaunchFailure::Rejected(failure.into_error())
+    }
 }
 
 /// Classify a non-200 HTTP response to `/launch`. A 4xx is an explicit
@@ -405,6 +436,24 @@ mod tests {
             launch_http_failure("/launch", 503),
             LaunchFailure::Unconfirmed(_)
         ));
+    }
+
+    #[test]
+    fn launch_transport_failure_distinguishes_pre_and_post_write() {
+        match launch_transport_failure(RequestFailure::not_sent(crate::Error::Protocol(
+            "connect failed".into(),
+        ))) {
+            LaunchFailure::Rejected(err) => assert!(err.to_string().contains("connect failed")),
+            other => panic!("pre-write failure must be a definitive rejection, got {other:?}"),
+        }
+        match launch_transport_failure(RequestFailure::possibly_sent(crate::Error::Protocol(
+            "response timed out".into(),
+        ))) {
+            LaunchFailure::Unconfirmed(err) => {
+                assert!(err.to_string().contains("response timed out"))
+            }
+            other => panic!("post-write failure must stay unconfirmed, got {other:?}"),
+        }
     }
 
     #[test]
