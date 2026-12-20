@@ -230,7 +230,14 @@ fn resolver_limiter() -> &'static ResolverLimiter {
     LIMITER.get_or_init(|| ResolverLimiter::new(MAX_CONCURRENT_RESOLVERS))
 }
 
-fn resolve_until(host: &str, port: u16, deadline: Instant) -> crate::Result<Vec<SocketAddr>> {
+/// Resolve `host:port` to every address within `deadline`, using the
+/// process-wide bounded resolver limiter. Direct IP literals bypass resolution
+/// and the limiter, returning immediately even if the deadline has passed.
+pub(crate) fn resolve_until(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> crate::Result<Vec<SocketAddr>> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }

@@ -120,6 +120,11 @@ const STARTUP_LEASE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::fro
 /// lifecycle lease before giving up without recording cancellation, so a later
 /// shutdown/Drop can retry instead of losing the host cancel permanently.
 const CANCEL_LEASE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Overall budget for resolving the control/video/audio endpoint addresses
+/// after RTSP PLAY. Shared across the three lookups and enforced by the
+/// discovery resolver limiter so a stalled OS resolver cannot hold the startup
+/// lease indefinitely.
+const STARTUP_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Bounded session-event queue capacity: enough for a keyframe-sized burst
 /// while the consumer is briefly busy, without unbounded growth if it stalls.
 const EVENT_QUEUE_CAPACITY: usize = 4096;
@@ -1189,6 +1194,27 @@ fn control_loop(
     }
 }
 
+/// Resolve a startup endpoint to an IPv4 address within a bounded deadline via
+/// the discovery resolver limiter. Direct IP literals bypass the limiter.
+/// Failures keep mapping to `Protocol` with the same `resolve`/`no IPv4` text.
+fn resolve_endpoint_ipv4_until(
+    host: &str,
+    port: u16,
+    deadline: std::time::Instant,
+) -> crate::Result<std::net::SocketAddr> {
+    let addrs = crate::discovery::resolve_until(host, port, deadline).map_err(|e| {
+        let detail = match e {
+            crate::Error::Io(io) => io.to_string(),
+            other => other.to_string(),
+        };
+        crate::Error::Protocol(format!("resolve {host}: {detail}"))
+    })?;
+    addrs
+        .into_iter()
+        .find(std::net::SocketAddr::is_ipv4)
+        .ok_or_else(|| crate::Error::Protocol(format!("{host} has no IPv4 address")))
+}
+
 impl StreamSession {
     /// Bring up the data plane for `app_id` on `host` (an IP the host can reach
     /// back — not loopback) and start streaming datagrams into `events`.
@@ -1208,7 +1234,6 @@ impl StreamSession {
     ) -> crate::Result<Self> {
         use crate::launch::LaunchFailure;
         use crate::rtsp::RtspClient;
-        use std::net::{SocketAddr, ToSocketAddrs};
         use std::sync::atomic::{AtomicBool, AtomicU32};
         use std::sync::{mpsc, Arc, Mutex};
         use std::time::Duration;
@@ -1277,16 +1302,11 @@ impl StreamSession {
         };
         let rs = rtsp.handshake(&announce)?; // OPTIONS..ANNOUNCE..PLAY — arms the host
 
-        let resolve = |port: u16| -> crate::Result<SocketAddr> {
-            (host, port)
-                .to_socket_addrs()
-                .map_err(|e| crate::Error::Protocol(format!("resolve {host}: {e}")))?
-                .find(SocketAddr::is_ipv4)
-                .ok_or_else(|| crate::Error::Protocol(format!("{host} has no IPv4 address")))
-        };
-        let control_addr = resolve(rs.ports.control_port)?;
-        let video_addr = resolve(rs.ports.video_port)?;
-        let audio_addr = resolve(rs.ports.audio_port)?;
+        let resolve_deadline = std::time::Instant::now() + STARTUP_RESOLVE_TIMEOUT;
+        let control_addr =
+            resolve_endpoint_ipv4_until(host, rs.ports.control_port, resolve_deadline)?;
+        let video_addr = resolve_endpoint_ipv4_until(host, rs.ports.video_port, resolve_deadline)?;
+        let audio_addr = resolve_endpoint_ipv4_until(host, rs.ports.audio_port, resolve_deadline)?;
 
         // Control thread: owns ENet from connect to teardown.
         let (cmd_tx, cmd_rx) = mpsc::channel::<ControlCmd>();
@@ -1561,6 +1581,29 @@ mod tests {
     #[test]
     fn new_session_is_idle() {
         assert_eq!(Session::new().phase(), Phase::Idle);
+    }
+
+    #[test]
+    fn resolve_endpoint_ipv4_until_is_bounded_and_maps_errors() {
+        let expired = Instant::now() - Duration::from_millis(1);
+        let v4 = resolve_endpoint_ipv4_until("127.0.0.1", 47984, expired)
+            .expect("direct IPv4 literal bypasses resolver deadline");
+        assert_eq!(v4, "127.0.0.1:47984".parse::<SocketAddr>().unwrap());
+
+        let err = resolve_endpoint_ipv4_until("::1", 47984, Instant::now())
+            .expect_err("IPv6 literal has no IPv4 address");
+        assert!(matches!(err, crate::Error::Protocol(msg) if msg == "::1 has no IPv4 address"));
+
+        let err =
+            resolve_endpoint_ipv4_until("definitely-does-not-resolve.invalid", 47984, expired)
+                .expect_err("expired deadline must fail before starting a resolver call");
+        match err {
+            crate::Error::Protocol(msg) => {
+                assert!(msg.starts_with("resolve definitely-does-not-resolve.invalid: "));
+                assert!(msg.contains("timed out"));
+            }
+            other => panic!("expected Protocol error, got {other:?}"),
+        }
     }
 
     /// One receive thread wired to loopback sockets standing in for the host.
