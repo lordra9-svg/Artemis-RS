@@ -1359,9 +1359,10 @@ impl StreamSession {
     /// network counters plus timestamp after all workers have joined and before
     /// any host cancellation is requested. Idempotent: repeated calls return
     /// the same cached sample and skip further teardown; the captured instant
-    /// remains the pre-cancel boundary. Split from `cancel_host` so a caller
-    /// can publish frozen final stats before requesting host cancellation.
-    pub fn stop_workers(&mut self) -> ShutdownNetStats {
+    /// remains the pre-cancel boundary. Kept private so a caller cannot pause
+    /// between worker stop and host cancellation (see
+    /// [`Self::shutdown_with`]).
+    fn stop_workers(&mut self) -> ShutdownNetStats {
         if let Some(stats) = self.shutdown_stats {
             return stats;
         }
@@ -1388,8 +1389,10 @@ impl StreamSession {
     /// deadline). Stops workers and captures final stats first if a caller has
     /// not already done so, preserving the pre-cancel stats boundary.
     /// Idempotent; errors/timeouts do not confirm that the host stopped its
-    /// session.
-    pub fn cancel_host(&mut self) {
+    /// session. Kept private so a caller cannot send cancellation after
+    /// finishing local teardown and starting a replacement session on the same
+    /// pairing (see [`Self::shutdown_with`]).
+    fn cancel_host(&mut self) {
         let _ = self.stop_workers();
         if self.cancel_requested {
             return;
@@ -1400,17 +1403,44 @@ impl StreamSession {
         let _ = self.client.cancel_with_timeout(CANCEL_TIMEOUT);
     }
 
-    /// Stop the media/control workers and request local host-session
+    /// Stop the media/control workers, invoke `on_workers_stopped` with the
+    /// frozen final local network counters, and then request local host-session
     /// cancellation (best effort, bounded by one overall deadline), returning
-    /// the final cumulative local network counters captured after all workers
-    /// have joined and before cancellation begins. Cancellation errors/timeouts
-    /// do not confirm that the host stopped its session. Idempotent; repeated
-    /// calls return the cached sample and skip teardown/cancellation. Dropping a
-    /// session also performs this shutdown.
-    pub fn shutdown(&mut self) -> ShutdownNetStats {
+    /// the cached final sample. Cancellation errors/timeouts do not confirm
+    /// that the host stopped its session. Idempotent: repeated calls return the
+    /// cached sample and skip teardown, the callback, and cancellation.
+    /// Dropping a session also performs this shutdown.
+    ///
+    /// This is the only public teardown entry point (besides `Drop`): the
+    /// worker-stop and cancellation steps are intentionally not exposed
+    /// separately. Between those steps an embedder could finish local teardown
+    /// and start a replacement session on the same pairing, after which this
+    /// older handle would send `/cancel` and stop the replacement. Running
+    /// `on_workers_stopped` while `&mut self` is held keeps stats publication
+    /// before cancellation and prevents a replacement from being scheduled via
+    /// the normal handle lifecycle until this method returns. The callback runs
+    /// only on the call that performs teardown.
+    pub fn shutdown_with(
+        &mut self,
+        on_workers_stopped: impl FnOnce(ShutdownNetStats),
+    ) -> ShutdownNetStats {
+        let first_shutdown = self.shutdown_stats.is_none();
         let stats = self.stop_workers();
+        if first_shutdown {
+            on_workers_stopped(stats);
+        }
         self.cancel_host();
         stats
+    }
+
+    /// Stop the media/control workers and request local host-session
+    /// cancellation without a stats-publication callback. Equivalent to
+    /// [`Self::shutdown_with`] with a no-op callback and the same atomic
+    /// teardown/cancellation boundary and cached-sample idempotence. Returns
+    /// the final cumulative local network counters captured after all workers
+    /// have joined and before cancellation begins.
+    pub fn shutdown(&mut self) -> ShutdownNetStats {
+        self.shutdown_with(|_| {})
     }
 }
 
@@ -2370,11 +2400,15 @@ mod tests {
     #[test]
     fn shutdown_caches_first_final_stats_sample() {
         let mut sess = session_for_shutdown_test();
-        let first = sess.shutdown();
+        let mut callbacks = Vec::new();
+        let first = sess.shutdown_with(|stats| callbacks.push(stats));
         let after_first = Instant::now();
         std::thread::sleep(Duration::from_millis(2));
         sess.counters.video_packets.store(99, Ordering::Relaxed);
-        let second = sess.shutdown();
+        let second = sess.shutdown_with(|stats| callbacks.push(stats));
+        assert_eq!(callbacks.len(), 1, "callback runs only on first teardown");
+        assert_eq!(callbacks[0].net, first.net);
+        assert_eq!(callbacks[0].captured_at, first.captured_at);
         assert_eq!(first.net.video_packets, 7);
         assert_eq!(first.net.video_bytes, 700);
         assert_eq!(second.net, first.net);
@@ -2384,6 +2418,42 @@ mod tests {
         );
         assert!(first.captured_at <= after_first);
         assert!(sess.workers_stopped && sess.cancel_requested);
+    }
+
+    #[test]
+    fn shutdown_callback_runs_after_worker_stop_before_cancel() {
+        let mut sess = session_for_shutdown_test();
+        let worker_done = Arc::new(AtomicBool::new(false));
+        let worker_flag = worker_done.clone();
+        sess.threads.push(std::thread::spawn(move || {
+            worker_flag.store(true, Ordering::Release);
+        }));
+
+        let observed_worker_done = Arc::new(AtomicBool::new(false));
+        let observed = observed_worker_done.clone();
+        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+            sess.shutdown_with(|stats| {
+                assert_eq!(stats.net.video_packets, 7);
+                observed.store(worker_done.load(Ordering::Acquire), Ordering::Release);
+                panic!("stop after callback to inspect teardown state");
+            })
+        }));
+        assert!(outcome.is_err(), "callback must abort before cancellation");
+        assert!(
+            observed_worker_done.load(Ordering::Acquire),
+            "workers must be joined before the callback runs"
+        );
+        assert!(sess.workers_stopped);
+        assert!(
+            !sess.cancel_requested,
+            "host cancellation must not be requested before the callback"
+        );
+
+        let mut rerun = 0;
+        let stats = sess.shutdown_with(|_| rerun += 1);
+        assert_eq!(stats.net.video_packets, 7);
+        assert_eq!(rerun, 0, "callback does not rerun after teardown");
+        assert!(sess.cancel_requested);
     }
 
     #[test]

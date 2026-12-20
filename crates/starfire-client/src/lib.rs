@@ -1162,20 +1162,21 @@ impl Pipeline {
             }
         })();
 
-        // Join media/control workers and capture frozen final counters first,
-        // publish them before any host cancellation so stats stop at worker
-        // stop time even while /cancel is pending, and only then request
-        // cancellation outside the stats mutex. The Stopped notification is
-        // sent after this teardown finishes.
-        let final_stats = sess.stop_workers();
-        if let Ok(mut st) = self.stats.lock() {
-            st.publish_final(
-                final_stats,
-                dep.stats(),
-                audio_dropped.load(Ordering::Relaxed),
-            );
-        }
-        sess.cancel_host();
+        // Join media/control workers, publish the frozen final counters under
+        // the stats lock before host cancellation is requested, and then issue
+        // cancellation atomically inside the same session call so the handle
+        // cannot be replaced between teardown and /cancel. Stats stop at
+        // worker-stop time even while /cancel is pending. The Stopped
+        // notification is sent after this teardown finishes.
+        let _ = sess.shutdown_with(|final_stats| {
+            if let Ok(mut st) = self.stats.lock() {
+                st.publish_final(
+                    final_stats,
+                    dep.stats(),
+                    audio_dropped.load(Ordering::Relaxed),
+                );
+            }
+        });
         outcome
     }
 
