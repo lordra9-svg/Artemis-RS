@@ -98,8 +98,10 @@ impl HttpsClient {
         let mut tls = StreamOwned::new(conn, sock);
         // Complete the TLS handshake under the earlier deadline, then give the
         // remaining overall budget (at least the reserved slice) to the request
-        // write and response read.
-        tls.conn.complete_io(&mut tls.sock)?;
+        // write and response read. `complete_io` can return `Ok` after partial
+        // progress while still handshaking, so keep driving it until the
+        // handshake actually finishes instead of extending the deadline early.
+        complete_tls_handshake(&mut tls.conn, &mut tls.sock, handshake_deadline)?;
         tls.sock.deadline = deadline;
 
         let request = format!(
@@ -111,6 +113,41 @@ impl HttpsClient {
         // is a normal end-of-response here, so keep whatever we read.
         read_http_response(&mut tls, true)
     }
+}
+
+/// Drive `conn.complete_io` until the TLS handshake finishes, keeping the
+/// earlier handshake deadline in force. `complete_io` may return `Ok` after
+/// partial progress while still handshaking (for example after reading part of
+/// a record and then hitting WouldBlock); retrying under the same deadline
+/// preserves the request-write reserve. A WouldBlock/TimedOut from the socket's
+/// deadline timeout is surfaced as TimedOut once the deadline is reached, and
+/// no-progress retries pause briefly so a stuck handshake cannot busy-spin
+/// until the deadline.
+fn complete_tls_handshake<T: Read + Write>(
+    conn: &mut ClientConnection,
+    io: &mut T,
+    deadline: Instant,
+) -> std::io::Result<()> {
+    while conn.is_handshaking() {
+        match conn.complete_io(io) {
+            Ok((0, 0)) => {
+                let remaining = remaining_until(deadline, Instant::now())?;
+                std::thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
+            Ok(_) => {}
+            Err(e)
+                if matches!(
+                    e.kind(),
+                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
+                ) =>
+            {
+                let remaining = remaining_until(deadline, Instant::now())?;
+                std::thread::sleep(remaining.min(Duration::from_millis(1)));
+            }
+            Err(e) => return Err(e),
+        }
+    }
+    Ok(())
 }
 
 /// Slice of the overall request budget reserved for writing the request after
@@ -310,6 +347,34 @@ mod tests {
                 .kind(),
             std::io::ErrorKind::TimedOut
         );
+    }
+
+    #[test]
+    fn handshake_retries_would_block_and_times_out_at_deadline() {
+        let id = crate::pairing::ClientIdentity::generate("starfire-test").unwrap();
+        let https = HttpsClient::new(&id.cert_pem, &id.key_pem, None).unwrap();
+        let server_name = ServerName::try_from("example.invalid".to_string()).unwrap();
+        let mut conn = ClientConnection::new(https.config.clone(), server_name).unwrap();
+        struct BlockedIo;
+        impl Read for BlockedIo {
+            fn read(&mut self, _buf: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::WouldBlock.into())
+            }
+        }
+        impl Write for BlockedIo {
+            fn write(&mut self, _buf: &[u8]) -> std::io::Result<usize> {
+                Err(std::io::ErrorKind::WouldBlock.into())
+            }
+            fn flush(&mut self) -> std::io::Result<()> {
+                Ok(())
+            }
+        }
+        let mut io = BlockedIo;
+        let started = Instant::now();
+        let err = complete_tls_handshake(&mut conn, &mut io, started + Duration::from_millis(20))
+            .expect_err("blocked handshake must hit the handshake deadline");
+        assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+        assert!(started.elapsed() < Duration::from_secs(2));
     }
 
     #[test]

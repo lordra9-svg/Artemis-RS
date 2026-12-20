@@ -63,7 +63,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -335,7 +335,12 @@ struct StatsState {
     /// Live counter source for capturing a consistent reset baseline.
     live_net: Option<LiveNetSnapshot>,
     rtt: Duration,
+    /// Cumulative audio drops reported by the pipeline.
     audio_dropped: u64,
+    /// Audio-drop baseline captured at the last reset/start boundary.
+    audio_dropped_base: u64,
+    /// Live cumulative audio-drop counter for capturing that boundary.
+    live_audio: Option<Arc<AtomicU64>>,
     receive: LatencySeries,
     queue: LatencySeries,
     decode: LatencySeries,
@@ -371,6 +376,8 @@ impl StatsState {
             live_net: None,
             rtt: Duration::ZERO,
             audio_dropped: 0,
+            audio_dropped_base: 0,
+            live_audio: None,
             receive: LatencySeries::new(),
             queue: LatencySeries::new(),
             decode: LatencySeries::new(),
@@ -403,6 +410,13 @@ impl StatsState {
         self.install_live_net(snapshot);
     }
 
+    fn set_live_audio(&mut self, handle: Arc<AtomicU64>) {
+        let current = handle.load(Ordering::Relaxed);
+        self.audio_dropped = current;
+        self.audio_dropped_base = current;
+        self.live_audio = Some(handle);
+    }
+
     /// Publish the frozen final counters captured after the session workers
     /// stop: network, reassembly, and dropped audio share this one update so a
     /// snapshot taken between teardown and the next periodic refresh sees the
@@ -422,6 +436,7 @@ impl StatsState {
                 .saturating_duration_since(self.net_started),
         );
         self.live_net = None;
+        self.live_audio = None;
     }
 
     /// Reset the decoder-readiness window (elapsed, frames, reassembly, audio,
@@ -436,6 +451,11 @@ impl StatsState {
             self.net_started,
             self.live_net.clone(),
         );
+        let live_audio = self.live_audio.clone();
+        let audio_dropped = match &live_audio {
+            Some(handle) => handle.load(Ordering::Relaxed),
+            None => self.audio_dropped,
+        };
         *self = Self::new();
         self.codec = codec;
         self.resolution = resolution;
@@ -444,11 +464,18 @@ impl StatsState {
         self.net_base = net_base;
         self.net_started = net_started;
         self.live_net = live_net;
+        self.audio_dropped = audio_dropped;
+        self.audio_dropped_base = audio_dropped;
+        self.live_audio = live_audio;
     }
 
     fn reset(&mut self) {
         let (codec, resolution, rtt) = (self.codec, self.resolution, self.rtt);
-        let (reassembly, live_net) = (self.reassembly, self.live_net.clone());
+        let (reassembly, live_net, live_audio) = (
+            self.reassembly,
+            self.live_net.clone(),
+            self.live_audio.clone(),
+        );
         // Capture the live counters and network timestamp at the reset
         // boundary, not the stale periodic-refresh sample, and use that same
         // approximate live snapshot for both current and baseline. Its fields
@@ -461,6 +488,10 @@ impl StatsState {
             }
             None => self.net,
         };
+        let audio_dropped = match &live_audio {
+            Some(handle) => handle.load(Ordering::Relaxed),
+            None => self.audio_dropped,
+        };
         *self = Self::new();
         self.codec = codec;
         self.resolution = resolution;
@@ -471,6 +502,9 @@ impl StatsState {
         self.net_base = net;
         self.net_started = net_started;
         self.live_net = live_net;
+        self.audio_dropped = audio_dropped;
+        self.audio_dropped_base = audio_dropped;
+        self.live_audio = live_audio;
     }
 
     fn snapshot(&self) -> ClientStats {
@@ -519,7 +553,7 @@ impl StatsState {
                 audio_rcvbuf: n.audio_rcvbuf,
             },
             rtt: self.rtt,
-            audio_dropped: self.audio_dropped,
+            audio_dropped: self.audio_dropped.saturating_sub(self.audio_dropped_base),
             receive: self.receive.summary(),
             queue: self.queue.summary(),
             decode: self.decode.summary(),
@@ -947,7 +981,10 @@ impl Pipeline {
         // closure so teardown can publish their final values alongside the
         // frozen network sample, including on early-exit paths.
         let mut dep = Depacketizer::new(codec).gate_on_keyframes(true);
-        let mut audio_dropped = 0u64;
+        let audio_dropped = Arc::new(AtomicU64::new(0));
+        if let Ok(mut st) = self.stats.lock() {
+            st.set_live_audio(audio_dropped.clone());
+        }
 
         let outcome = (|| -> Result<(), String> {
             let mut decoder = self.make_decoder(codec)?;
@@ -1024,7 +1061,9 @@ impl Pipeline {
                         if let Some(tx) = &self.audio_tx {
                             match tx.try_send(data) {
                                 Ok(()) => {}
-                                Err(TrySendError::Full(_)) => audio_dropped += 1,
+                                Err(TrySendError::Full(_)) => {
+                                    audio_dropped.fetch_add(1, Ordering::Relaxed);
+                                }
                                 Err(TrySendError::Disconnected(_)) => {}
                             }
                         }
@@ -1056,7 +1095,7 @@ impl Pipeline {
                         st.reassembly = dep.stats();
                         st.net = sess.net_stats();
                         st.rtt = rtt;
-                        st.audio_dropped = audio_dropped;
+                        st.audio_dropped = audio_dropped.load(Ordering::Relaxed);
                     }
                 }
             }
@@ -1069,7 +1108,11 @@ impl Pipeline {
         // sent after this teardown finishes.
         let final_stats = sess.stop_workers();
         if let Ok(mut st) = self.stats.lock() {
-            st.publish_final(final_stats, dep.stats(), audio_dropped);
+            st.publish_final(
+                final_stats,
+                dep.stats(),
+                audio_dropped.load(Ordering::Relaxed),
+            );
         }
         sess.cancel_host();
         outcome
@@ -1472,6 +1515,55 @@ mod tests {
         assert_eq!(again.mbps(), snap.mbps());
         assert_eq!(again.reassembly.frames_lost, 7);
         assert_eq!(again.audio_dropped, 4);
+    }
+
+    #[test]
+    fn audio_drop_final_publish_honors_reset_boundary() {
+        let audio = Arc::new(AtomicU64::new(3));
+        let mut st = StatsState::new();
+        st.set_live_audio(audio.clone());
+        assert_eq!(st.snapshot().audio_dropped, 3);
+
+        // Drops happen before reset_stats, including after the last refresh.
+        audio.store(5, Ordering::Relaxed);
+        st.reset();
+        assert_eq!(st.snapshot().audio_dropped, 0);
+
+        let net_started = Instant::now() - Duration::from_secs(1);
+        st.net_started = net_started;
+        st.publish_final(
+            session::ShutdownNetStats {
+                net: NetStats::default(),
+                captured_at: net_started,
+            },
+            ReassemblyStats::default(),
+            5,
+        );
+        assert_eq!(
+            st.snapshot().audio_dropped,
+            0,
+            "final publish must not reintroduce pre-reset drops"
+        );
+        assert!(st.live_audio.is_none());
+
+        // Drops after the reset boundary are retained in the final report.
+        let audio = Arc::new(AtomicU64::new(3));
+        let mut st = StatsState::new();
+        st.set_live_audio(audio.clone());
+        audio.store(5, Ordering::Relaxed);
+        st.reset();
+        audio.store(7, Ordering::Relaxed);
+        let net_started = Instant::now() - Duration::from_secs(1);
+        st.net_started = net_started;
+        st.publish_final(
+            session::ShutdownNetStats {
+                net: NetStats::default(),
+                captured_at: net_started,
+            },
+            ReassemblyStats::default(),
+            7,
+        );
+        assert_eq!(st.snapshot().audio_dropped, 2);
     }
 
     #[test]

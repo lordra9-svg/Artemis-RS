@@ -113,6 +113,9 @@ const CONTROL_TICK: std::time::Duration = std::time::Duration::from_millis(2);
 const POOL_LIMIT: usize = 1024;
 /// Overall timeout for best-effort host cancellation requests.
 const CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Maximum time a start attempt waits for another attempt's startup lease on
+/// the same cancellation target before failing instead of blocking forever.
+const STARTUP_LEASE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
 /// Bounded session-event queue capacity: enough for a keyframe-sized burst
 /// while the consumer is briefly busy, without unbounded growth if it stalls.
 const EVENT_QUEUE_CAPACITY: usize = 4096;
@@ -281,22 +284,55 @@ struct StartupLeaseGuard {
 }
 
 impl StartupLeaseGuard {
-    fn acquire(key: StartupLeaseKey) -> Self {
-        Self::acquire_with(key, || {})
+    fn acquire(key: StartupLeaseKey) -> crate::Result<Self> {
+        Self::acquire_with_timeout(key, STARTUP_LEASE_WAIT_TIMEOUT, || {})
+    }
+
+    fn acquire_with(key: StartupLeaseKey, on_wait: impl FnMut()) -> crate::Result<Self> {
+        Self::acquire_with_timeout(key, STARTUP_LEASE_WAIT_TIMEOUT, on_wait)
     }
 
     /// `on_wait` runs while the lease mutex is held, immediately before the
     /// condvar wait on an occupied key (used by tests to observe the blocked
-    /// branch).
-    fn acquire_with(key: StartupLeaseKey, mut on_wait: impl FnMut()) -> Self {
+    /// branch). Waits at most `timeout`; on timeout returns an error without
+    /// mutating the active set or disturbing the owner's lease.
+    fn acquire_with_timeout(
+        key: StartupLeaseKey,
+        timeout: std::time::Duration,
+        mut on_wait: impl FnMut(),
+    ) -> crate::Result<Self> {
         let (lock, wake) = startup_leases();
         let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        let deadline = std::time::Instant::now().checked_add(timeout);
         while active.contains(&key) {
             on_wait();
-            active = wake.wait(active).unwrap_or_else(|e| e.into_inner());
+            match deadline {
+                Some(deadline) => {
+                    let now = std::time::Instant::now();
+                    if now >= deadline {
+                        return Err(crate::Error::Protocol(format!(
+                            "timed out waiting for startup lease on {}:{}",
+                            key.host, key.https_port
+                        )));
+                    }
+                    let (guard, wait) = wake
+                        .wait_timeout(active, deadline.saturating_duration_since(now))
+                        .unwrap_or_else(|e| e.into_inner());
+                    active = guard;
+                    if wait.timed_out() && active.contains(&key) {
+                        return Err(crate::Error::Protocol(format!(
+                            "timed out waiting for startup lease on {}:{}",
+                            key.host, key.https_port
+                        )));
+                    }
+                }
+                None => {
+                    active = wake.wait(active).unwrap_or_else(|e| e.into_inner());
+                }
+            }
         }
         active.insert(key.clone());
-        Self { key }
+        Ok(Self { key })
     }
 }
 
@@ -1094,7 +1130,7 @@ impl StreamSession {
             client.unique_id(),
             cancel_host,
             cancel_port,
-        ));
+        ))?;
 
         // Clear any stale session first (e.g. a prior client that didn't tear
         // down cleanly) so launch doesn't 400 with "app already running". A
@@ -2113,7 +2149,7 @@ mod tests {
     #[test]
     fn startup_lease_serializes_same_uniqueid() {
         let key = lease_key("unit-test-startup-lease-id", "192.0.2.10", 47984);
-        let first = StartupLeaseGuard::acquire(key.clone());
+        let first = StartupLeaseGuard::acquire(key.clone()).expect("first startup lease");
         let (started_tx, started_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
@@ -2122,7 +2158,8 @@ mod tests {
                 if let Some(tx) = started_tx.take() {
                     let _ = tx.send(());
                 }
-            });
+            })
+            .expect("second startup lease after release");
             let _ = ready_tx.send(());
             drop(second);
         });
@@ -2142,14 +2179,17 @@ mod tests {
 
     #[test]
     fn startup_lease_allows_same_uniqueid_for_different_cancel_targets() {
-        let first = StartupLeaseGuard::acquire(lease_key("same-id", "alpha.example", 47984));
+        let first = StartupLeaseGuard::acquire(lease_key("same-id", "alpha.example", 47984))
+            .expect("first startup lease");
         let (ready_tx, ready_rx) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
             let other_host =
-                StartupLeaseGuard::acquire(lease_key("same-id", "beta.example", 47984));
+                StartupLeaseGuard::acquire(lease_key("same-id", "beta.example", 47984))
+                    .expect("unrelated host lease");
             drop(other_host);
             let other_port =
-                StartupLeaseGuard::acquire(lease_key("same-id", "alpha.example", 48000));
+                StartupLeaseGuard::acquire(lease_key("same-id", "alpha.example", 48000))
+                    .expect("unrelated port lease");
             let _ = ready_tx.send(());
             drop(other_port);
         });
@@ -2172,7 +2212,8 @@ mod tests {
             normalize_cancel_host("0:0:0:0:0:0:0:1"),
             normalize_cancel_host("::1")
         );
-        let first = StartupLeaseGuard::acquire(lease_key("norm-id", "Example.COM.", 47984));
+        let first = StartupLeaseGuard::acquire(lease_key("norm-id", "Example.COM.", 47984))
+            .expect("first startup lease");
         let (blocked_tx, blocked_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
@@ -2182,7 +2223,8 @@ mod tests {
                     if let Some(tx) = blocked_tx.take() {
                         let _ = tx.send(());
                     }
-                });
+                })
+                .expect("normalized startup lease after release");
             let _ = ready_tx.send(());
             drop(second);
         });
@@ -2198,6 +2240,32 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("normalized target acquired after release");
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn startup_lease_waiter_times_out_without_touching_owner() {
+        let key = lease_key("timeout-id", "192.0.2.20", 47984);
+        let first = StartupLeaseGuard::acquire(key.clone()).expect("first startup lease");
+        let started = std::time::Instant::now();
+        let err =
+            StartupLeaseGuard::acquire_with_timeout(key.clone(), Duration::from_millis(25), || {})
+                .err()
+                .expect("second startup lease must time out while first is held");
+        assert!(started.elapsed() < Duration::from_secs(2));
+        assert!(
+            err.to_string().contains("startup lease"),
+            "unexpected error: {err}"
+        );
+        // Timing out must not release the owner's lease; dropping it does.
+        let still_held =
+            StartupLeaseGuard::acquire_with_timeout(key.clone(), Duration::from_millis(20), || {})
+                .err();
+        assert!(still_held.is_some(), "owner lease must still be held");
+        drop(first);
+        let reacquired =
+            StartupLeaseGuard::acquire_with_timeout(key, Duration::from_millis(200), || {})
+                .expect("lease free after owner drop");
+        drop(reacquired);
     }
 
     fn session_for_shutdown_test() -> StreamSession {
