@@ -107,6 +107,18 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   session stopped by failed-start cleanup. Fixing that needs a host/protocol
   change (an attempt/session-scoped cancel); the best-effort launch-error cleanup
   cancel remains.
+- **Cumulative launch-response deadline residual:** `/launch` uses one overall
+  mTLS deadline across connect, TLS handshake, request write, and response read.
+  The small write reserve keeps a slow handshake from starving the request send,
+  but if connect/TLS (or a stalled write) consumes most of the budget, a host
+  that committed the launch may lack time to return its valid response. That
+  timeout is `Unconfirmed`, so startup cleanup sends the uniqueid-only `/cancel`
+  and can roll back the caller's own launch. The protocol provides no host
+  response-time bound or session-scoped cancel token; carving a larger fixed
+  response slice out of the same deadline would only move the cliff to slower
+  responses while shortening valid connect/TLS paths. The single bounded
+  deadline is kept deliberately; callers that can tolerate a longer bounded
+  launch may choose a larger request timeout.
 
 ## Output of this phase
 

@@ -110,7 +110,9 @@ impl HttpsClient {
     /// earlier deadline so a slow handshake cannot consume the whole budget
     /// before a shutdown `/cancel` request is written. Tradeoff: if connect or
     /// the handshake does not finish before that earlier deadline the request is
-    /// not sent; all work remains bounded by the overall `timeout`.
+    /// not sent; all work remains bounded by the overall `timeout`. See
+    /// [`get_with_phase`](Self::get_with_phase) for the response-window
+    /// residual this cumulative deadline leaves.
     pub fn get(
         &self,
         host: &str,
@@ -125,6 +127,20 @@ impl HttpsClient {
     /// Like [`get`](Self::get), but preserves whether the failure happened
     /// before or after the request write began so callers can tell a definite
     /// non-send (connect/TLS/handshake failure) from an ambiguous outcome.
+    ///
+    /// Tradeoff / residual: every phase shares this one deadline, and only a
+    /// small slice is reserved from connect/TLS for the request write. If
+    /// connect/TLS (or a stalled write) consumes most of the budget, a host may
+    /// still commit a non-idempotent request such as `/launch` and then lack
+    /// time to return its otherwise valid response. `/launch` treats that
+    /// timeout as unconfirmed and startup cleanup sends `/cancel`, which can
+    /// roll back the caller's own just-launched session. Carving out a larger
+    /// fixed response slice would merely move the cliff to slower responses
+    /// while shortening valid connect/TLS paths; the protocol defines neither
+    /// a host response-time bound nor a session-scoped cancel token. The single
+    /// cumulative deadline is therefore deliberate: callers that can tolerate a
+    /// longer bounded launch may choose a larger timeout, and startup cleanup
+    /// must still resolve an ambiguous post-write outcome.
     pub(crate) fn get_with_phase(
         &self,
         host: &str,

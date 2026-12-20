@@ -72,7 +72,10 @@ pub(crate) enum LaunchFailure {
     Rejected(crate::Error),
     /// Transport/TLS/timeout at or after the request write, malformed/partial
     /// response, or a 200 response without a session URL: the host may have
-    /// committed a session.
+    /// committed a session. This includes a committed launch whose valid
+    /// response missed the one cumulative HTTPS deadline (see
+    /// `HttpsClient::get_with_phase`): cleanup then sends the uniqueid-only
+    /// `/cancel`, which cannot distinguish it from a successor session.
     Unconfirmed(crate::Error),
 }
 

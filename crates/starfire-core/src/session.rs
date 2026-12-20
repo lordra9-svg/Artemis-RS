@@ -319,6 +319,19 @@ impl StartupLeaseGuard {
         Self::acquire_with_timeout(key, STARTUP_LEASE_WAIT_TIMEOUT, || {})
     }
 
+    /// Acquire only if no same-target startup or teardown holds the lease.
+    /// Shutdown cancellation uses this so it can neither block behind nor race
+    /// an in-progress same-target lifecycle operation.
+    fn try_acquire(key: StartupLeaseKey) -> Option<Self> {
+        let (lock, _) = startup_leases();
+        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
+        if active.contains(&key) {
+            return None;
+        }
+        active.insert(key.clone());
+        Some(Self { key })
+    }
+
     fn acquire_with(key: StartupLeaseKey, on_wait: impl FnMut()) -> crate::Result<Self> {
         Self::acquire_with_timeout(key, STARTUP_LEASE_WAIT_TIMEOUT, on_wait)
     }
@@ -373,6 +386,63 @@ impl Drop for StartupLeaseGuard {
         let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
         active.remove(&self.key);
         wake.notify_all();
+    }
+}
+
+/// Latest successfully started session for one cancellation target. `/cancel`
+/// identifies only `uniqueid` and the destination host/HTTPS port, so an old
+/// handle must not send teardown cancellation after a newer session has become
+/// the owner of that target. Generation updates are short critical sections;
+/// callbacks and network requests run outside the map lock. Dropping the guard
+/// removes it only if no newer owner has replaced it.
+struct SessionOwner {
+    key: StartupLeaseKey,
+    generation: u64,
+}
+
+fn session_owners() -> &'static std::sync::Mutex<std::collections::HashMap<StartupLeaseKey, u64>> {
+    static OWNERS: std::sync::OnceLock<
+        std::sync::Mutex<std::collections::HashMap<StartupLeaseKey, u64>>,
+    > = std::sync::OnceLock::new();
+    OWNERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
+}
+
+impl SessionOwner {
+    fn register(key: StartupLeaseKey) -> Self {
+        static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let generation = NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let mut owners = session_owners().lock().unwrap_or_else(|e| e.into_inner());
+        owners.insert(key.clone(), generation);
+        Self { key, generation }
+    }
+
+    #[cfg(test)]
+    fn is_current(&self) -> bool {
+        session_owners()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(&self.key)
+            .is_some_and(|generation| *generation == self.generation)
+    }
+
+    /// Remove this owner only when it is still the latest generation.
+    fn release_if_current(&self) -> bool {
+        let mut owners = session_owners().lock().unwrap_or_else(|e| e.into_inner());
+        if owners
+            .get(&self.key)
+            .is_some_and(|generation| *generation == self.generation)
+        {
+            owners.remove(&self.key);
+            true
+        } else {
+            false
+        }
+    }
+}
+
+impl Drop for SessionOwner {
+    fn drop(&mut self) {
+        let _ = self.release_if_current();
     }
 }
 
@@ -806,7 +876,8 @@ impl ControlHandle {
 /// handshake (which arms the host), connects the ENet control channel (which
 /// sets the host's RTP source address), and opens/pings the media sockets — then
 /// streams received datagrams to the caller as [`SessionEvent`]s. Assumes an
-/// already-paired [`PairedClient`]. Cancels the host session on drop.
+/// already-paired [`PairedClient`]. Cancels the host session on drop while this
+/// handle is still the latest owner for its cancellation target.
 ///
 /// Threads (all owned by the session, all stopped on drop):
 /// * **video receive** / **audio receive** — each blocks in `recv` on its own
@@ -819,6 +890,7 @@ impl ControlHandle {
 /// [`PairedClient`]: crate::launch::PairedClient
 pub struct StreamSession {
     client: crate::launch::PairedClient,
+    owner: SessionOwner,
     control: ControlHandle,
     stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
     threads: Vec<std::thread::JoinHandle<()>>,
@@ -1158,11 +1230,8 @@ impl StreamSession {
         // the same target must not race a successor session. Attempts for a
         // different cancellation target do not block each other.
         let (cancel_host, cancel_port) = client.cancel_target();
-        let lease = StartupLeaseGuard::acquire(StartupLeaseKey::new(
-            client.unique_id(),
-            cancel_host,
-            cancel_port,
-        ))?;
+        let cancel_key = StartupLeaseKey::new(client.unique_id(), cancel_host, cancel_port);
+        let lease = StartupLeaseGuard::acquire(cancel_key.clone())?;
 
         // Clear any stale session first (e.g. a prior client that didn't tear
         // down cleanly) so launch doesn't 400 with "app already running". A
@@ -1310,10 +1379,14 @@ impl StreamSession {
 
         startup_cancel.disarm();
         drop(startup_cancel);
-        drop(lease);
         claim.commit();
+        // Register ownership while the startup lease still excludes same-target
+        // starts so an old handle's pending teardown sees the replacement.
+        let owner = SessionOwner::register(cancel_key);
+        drop(lease);
         Ok(Self {
             client,
+            owner,
             control,
             stop,
             threads,
@@ -1389,18 +1462,31 @@ impl StreamSession {
     /// deadline). Stops workers and captures final stats first if a caller has
     /// not already done so, preserving the pre-cancel stats boundary.
     /// Idempotent; errors/timeouts do not confirm that the host stopped its
-    /// session. Kept private so a caller cannot send cancellation after
-    /// finishing local teardown and starting a replacement session on the same
-    /// pairing (see [`Self::shutdown_with`]).
-    fn cancel_host(&mut self) {
+    /// session. Returns true only when this call was the current ownership
+    /// generation for the cancellation target and attempted `/cancel`; a stale
+    /// handle superseded by a replacement skips both cancellation and ownership
+    /// removal. Kept private so cancellation stays ordered with teardown (see
+    /// [`Self::shutdown_with`]).
+    fn cancel_host(&mut self) -> bool {
         let _ = self.stop_workers();
         if self.cancel_requested {
-            return;
+            return false;
         }
         self.cancel_requested = true;
+        // Serialize cancellation with same-target startup/teardown. If another
+        // lifecycle operation holds the lease, skip rather than block or race a
+        // possibly newer session; a busy startup performs its own stale cancel.
+        let Some(_lease) = StartupLeaseGuard::try_acquire(self.owner.key.clone()) else {
+            return false;
+        };
+        if !self.owner.release_if_current() {
+            return false;
+        }
         // Bounded overall deadline; best effort cancellation, host state is not
-        // confirmed here.
+        // confirmed here. The startup lease stays held across the request so a
+        // replacement cannot register while this owner's cancel is in flight.
         let _ = self.client.cancel_with_timeout(CANCEL_TIMEOUT);
+        true
     }
 
     /// Stop the media/control workers, invoke `on_workers_stopped` with the
@@ -1413,13 +1499,13 @@ impl StreamSession {
     ///
     /// This is the only public teardown entry point (besides `Drop`): the
     /// worker-stop and cancellation steps are intentionally not exposed
-    /// separately. Between those steps an embedder could finish local teardown
-    /// and start a replacement session on the same pairing, after which this
-    /// older handle would send `/cancel` and stop the replacement. Running
-    /// `on_workers_stopped` while `&mut self` is held keeps stats publication
-    /// before cancellation and prevents a replacement from being scheduled via
-    /// the normal handle lifecycle until this method returns. The callback runs
-    /// only on the call that performs teardown.
+    /// separately. `on_workers_stopped` runs after local teardown and before
+    /// cancellation so stats publication stays ahead of host cancellation. If
+    /// the callback starts a replacement session for the same cancellation
+    /// target, that session registers as the latest owner and this older
+    /// handle skips `/cancel`; repeated shutdown and `Drop` also leave the new
+    /// owner untouched. The callback runs only on the call that performs
+    /// teardown.
     pub fn shutdown_with(
         &mut self,
         on_workers_stopped: impl FnOnce(ShutdownNetStats),
@@ -1429,7 +1515,7 @@ impl StreamSession {
         if first_shutdown {
             on_workers_stopped(stats);
         }
-        self.cancel_host();
+        let _ = self.cancel_host();
         stats
     }
 
@@ -2366,20 +2452,37 @@ mod tests {
         );
     }
 
+    fn owner_generation(key: &StartupLeaseKey) -> Option<u64> {
+        session_owners()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied()
+    }
+
     fn session_for_shutdown_test() -> StreamSession {
+        static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        let uniqueid = format!("shutdown-test-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
+        session_for_shutdown_test_with_key(lease_key(&uniqueid, "127.0.0.1", 0))
+    }
+
+    fn session_for_shutdown_test_with_key(key: StartupLeaseKey) -> StreamSession {
         let identity = crate::pairing::ClientIdentity::generate("starfire-shutdown-test").unwrap();
         let https =
             crate::https::HttpsClient::new(&identity.cert_pem, &identity.key_pem, None).unwrap();
         // Port 0 fails connect immediately without touching a real host service.
-        let client = crate::launch::PairedClient::new(https, "127.0.0.1", 0, "shutdown-test");
+        let client =
+            crate::launch::PairedClient::new(https, &key.host, key.https_port, &key.uniqueid);
         let (cmd_tx, _cmd_rx) = mpsc::channel::<ControlCmd>();
         let (events_tx, _events_rx) = event_channel();
         let claim = SessionClaim::acquire(events_tx.shared.clone()).unwrap();
         let counters = Arc::new(NetCounters::default());
         counters.video_packets.store(7, Ordering::Relaxed);
         counters.video_bytes.store(700, Ordering::Relaxed);
+        let owner = SessionOwner::register(key);
         StreamSession {
             client,
+            owner,
             control: ControlHandle {
                 tx: cmd_tx,
                 rtt_us: Arc::new(std::sync::atomic::AtomicU32::new(0)),
@@ -2418,6 +2521,10 @@ mod tests {
         );
         assert!(first.captured_at <= after_first);
         assert!(sess.workers_stopped && sess.cancel_requested);
+        assert!(
+            !sess.owner.is_current(),
+            "a current owner that sends cancel releases its ownership"
+        );
     }
 
     #[test]
@@ -2454,6 +2561,106 @@ mod tests {
         assert_eq!(stats.net.video_packets, 7);
         assert_eq!(rerun, 0, "callback does not rerun after teardown");
         assert!(sess.cancel_requested);
+    }
+
+    #[test]
+    fn current_owner_shutdown_requests_cancel_once() {
+        let mut sess = session_for_shutdown_test();
+        let key = sess.owner.key.clone();
+        assert!(sess.owner.is_current());
+        assert!(
+            sess.cancel_host(),
+            "current owner must attempt host cancellation"
+        );
+        assert!(sess.cancel_requested);
+        assert!(
+            !sess.owner.is_current(),
+            "sending cancellation releases the current owner"
+        );
+        assert!(owner_generation(&key).is_none());
+        assert!(
+            !sess.cancel_host(),
+            "repeated shutdown must skip cancellation"
+        );
+    }
+
+    #[test]
+    fn superseded_owner_skips_cancel_and_drop_leaves_replacement() {
+        let key = lease_key("shutdown-superseded-id", "127.0.0.1", 0);
+        let mut old = session_for_shutdown_test_with_key(key.clone());
+        assert!(old.owner.is_current());
+        let replacement = SessionOwner::register(key.clone());
+        assert!(!old.owner.is_current());
+
+        assert!(
+            !old.cancel_host(),
+            "superseded owner must skip host cancellation"
+        );
+        assert!(
+            old.cancel_requested,
+            "shutdown still records that cancellation was decided"
+        );
+        assert!(replacement.is_current());
+
+        drop(old);
+        assert!(
+            replacement.is_current(),
+            "dropping an old handle must not clear the replacement owner"
+        );
+        drop(replacement);
+        assert!(owner_generation(&key).is_none());
+    }
+
+    #[test]
+    fn shutdown_callback_replacement_owner_skips_stale_cancel_without_deadlock() {
+        let key = lease_key("shutdown-callback-replacement-id", "127.0.0.1", 0);
+        let mut old = session_for_shutdown_test_with_key(key.clone());
+        let (done_tx, done_rx) = mpsc::channel();
+        let thread_key = key.clone();
+        let handle = std::thread::spawn(move || {
+            let mut replacement = None;
+            let first = old.shutdown_with(|stats| {
+                assert_eq!(stats.net.video_packets, 7);
+                let lease = StartupLeaseGuard::acquire(thread_key.clone())
+                    .expect("replacement startup lease must be available in callback");
+                replacement = Some(session_for_shutdown_test_with_key(thread_key.clone()));
+                drop(lease);
+            });
+            let replacement = replacement.expect("callback must register a replacement");
+            let replacement_current = replacement.owner.is_current();
+            let old_current = old.owner.is_current();
+            let second = old.shutdown();
+            assert_eq!(second.net, first.net);
+            drop(old);
+            let replacement_current_after_old_drop = replacement.owner.is_current();
+            let packets = first.net.video_packets;
+            drop(replacement);
+            let owner_cleared = owner_generation(&thread_key).is_none();
+            let _ = done_tx.send((
+                packets,
+                replacement_current,
+                old_current,
+                replacement_current_after_old_drop,
+                owner_cleared,
+            ));
+        });
+
+        let outcome = done_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("old shutdown deadlocked while callback registered a replacement");
+        assert_eq!(outcome.0, 7);
+        assert!(outcome.1, "replacement must own the cancellation target");
+        assert!(
+            !outcome.2,
+            "old handle must no longer be current after replacement"
+        );
+        assert!(
+            outcome.3,
+            "dropping old handle must not clear the replacement owner"
+        );
+        assert!(outcome.4, "replacement drop must clear its own ownership");
+        handle.join().unwrap();
+        assert!(owner_generation(&key).is_none());
     }
 
     #[test]
