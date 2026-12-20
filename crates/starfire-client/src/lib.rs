@@ -403,8 +403,19 @@ impl StatsState {
         self.install_live_net(snapshot);
     }
 
-    fn publish_final_net(&mut self, final_stats: session::ShutdownNetStats) {
+    /// Publish the frozen final counters captured after the session workers
+    /// stop: network, reassembly, and dropped audio share this one update so a
+    /// snapshot taken between teardown and the next periodic refresh sees the
+    /// same final sample across all cumulative counters.
+    fn publish_final(
+        &mut self,
+        final_stats: session::ShutdownNetStats,
+        reassembly: ReassemblyStats,
+        audio_dropped: u64,
+    ) {
         self.net = final_stats.net;
+        self.reassembly = reassembly;
+        self.audio_dropped = audio_dropped;
         self.net_elapsed_final = Some(
             final_stats
                 .captured_at
@@ -930,11 +941,16 @@ impl Pipeline {
         let control = sess.control();
         let _ = self.control.set(control.clone());
 
+        // Gate on keyframes: start at the first keyframe, and after a lost frame
+        // withhold everything that depends on it until the next keyframe.
+        // Reassembly and dropped-audio counters live outside the streaming
+        // closure so teardown can publish their final values alongside the
+        // frozen network sample, including on early-exit paths.
+        let mut dep = Depacketizer::new(codec).gate_on_keyframes(true);
+        let mut audio_dropped = 0u64;
+
         let outcome = (|| -> Result<(), String> {
             let mut decoder = self.make_decoder(codec)?;
-            // Gate on keyframes: start at the first keyframe, and after a lost frame
-            // withhold everything that depends on it until the next keyframe.
-            let mut dep = Depacketizer::new(codec).gate_on_keyframes(true);
 
             if let Ok(mut st) = self.stats.lock() {
                 st.reset_for_start();
@@ -948,7 +964,6 @@ impl Pipeline {
             let mut last_decoded: Option<u32> = None;
             let mut loss_window = 0i32;
             let mut last_loss_report = Instant::now();
-            let mut audio_dropped = 0u64;
 
             loop {
                 if self.stop.load(Ordering::Acquire) {
@@ -1054,7 +1069,7 @@ impl Pipeline {
         // sent after this teardown finishes.
         let final_stats = sess.stop_workers();
         if let Ok(mut st) = self.stats.lock() {
-            st.publish_final_net(final_stats);
+            st.publish_final(final_stats, dep.stats(), audio_dropped);
         }
         sess.cancel_host();
         outcome
@@ -1331,14 +1346,18 @@ mod tests {
         assert_eq!(later.net.dropped_media_packets, 4);
 
         let captured_at = st.net_started + Duration::from_secs(1);
-        st.publish_final_net(session::ShutdownNetStats {
-            net: NetStats {
-                video_packets: 15,
-                dropped_media_packets: 9,
-                ..NetStats::default()
+        st.publish_final(
+            session::ShutdownNetStats {
+                net: NetStats {
+                    video_packets: 15,
+                    dropped_media_packets: 9,
+                    ..NetStats::default()
+                },
+                captured_at,
             },
-            captured_at,
-        });
+            ReassemblyStats::default(),
+            0,
+        );
         let final_snap = st.snapshot();
         assert_eq!(final_snap.net.video_packets, 5);
         assert_eq!(final_snap.net.dropped_media_packets, 4);
@@ -1404,25 +1423,35 @@ mod tests {
             st.live_net = Some(snapshot);
         }
         st.reset(); // baseline 10 / 5
-                    // Last periodic refresh before shutdown saw 11 / 6.
+                    // Last periodic refresh before shutdown saw stale values.
         st.net = NetStats {
             video_packets: 11,
             dropped_media_packets: 6,
             ..NetStats::default()
         };
+        st.reassembly.frames_lost = 1;
+        st.audio_dropped = 1;
         // Final snapshot after media workers stopped captures teardown drops,
-        // with the network window frozen at worker-stop time (before /cancel).
+        // with the network window frozen at worker-stop time (before /cancel)
+        // and reassembly/audio dropped counters final as well.
         let net_started = Instant::now() - Duration::from_secs(10);
         st.net_started = net_started;
         let captured_at = net_started + Duration::from_secs(2);
-        st.publish_final_net(session::ShutdownNetStats {
-            net: NetStats {
-                video_packets: 15,
-                dropped_media_packets: 9,
-                ..NetStats::default()
+        st.publish_final(
+            session::ShutdownNetStats {
+                net: NetStats {
+                    video_packets: 15,
+                    dropped_media_packets: 9,
+                    ..NetStats::default()
+                },
+                captured_at,
             },
-            captured_at,
-        });
+            ReassemblyStats {
+                frames_lost: 7,
+                ..ReassemblyStats::default()
+            },
+            4,
+        );
         {
             let mut live = live.lock().unwrap();
             live.video_packets = 99;
@@ -1432,6 +1461,8 @@ mod tests {
         let snap = st.snapshot();
         assert_eq!(snap.net.video_packets, 5);
         assert_eq!(snap.net.dropped_media_packets, 4);
+        assert_eq!(snap.reassembly.frames_lost, 7);
+        assert_eq!(snap.audio_dropped, 4);
         assert!(
             snap.net_elapsed >= Duration::from_millis(1999)
                 && snap.net_elapsed <= Duration::from_millis(2001)
@@ -1439,6 +1470,8 @@ mod tests {
         let again = st.snapshot();
         assert_eq!(again.net_elapsed, snap.net_elapsed);
         assert_eq!(again.mbps(), snap.mbps());
+        assert_eq!(again.reassembly.frames_lost, 7);
+        assert_eq!(again.audio_dropped, 4);
     }
 
     #[test]

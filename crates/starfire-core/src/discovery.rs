@@ -120,8 +120,9 @@ pub(crate) fn connect_with_timeout(
 /// deadline (so callers can share one budget across resolution, connect, and
 /// later I/O). A stalled resolver thread is detached on timeout because the OS
 /// resolver call itself cannot be cancelled; detached workers are bounded
-/// process-wide by `ResolverLimiter` (see the residual there). Direct IP
-/// literals bypass resolution and take none of that budget or capacity.
+/// process-wide by `ResolverLimiter` (see the tradeoff there). Direct IP
+/// literals bypass resolution, resolver capacity admission, and that
+/// contention.
 pub(crate) fn connect_until(host: &str, port: u16, deadline: Instant) -> crate::Result<TcpStream> {
     if Instant::now() >= deadline {
         return Err(std::io::Error::new(
@@ -148,12 +149,22 @@ pub(crate) fn connect_until(host: &str, port: u16, deadline: Instant) -> crate::
 /// Capacity acquisition waits only until the caller's overall deadline and
 /// maps expiry to `TimedOut`.
 ///
-/// Residual: because the OS resolver cannot be cancelled, a stalled lookup
-/// still pins its worker thread (and one slot) for as long as the OS call
-/// blocks. At most `MAX_CONCURRENT_RESOLVERS` can be stuck at once; further
-/// hostname lookups wait for a slot until their deadline and then fail
-/// `TimedOut`, while direct IP literals bypass resolution (and this cap)
-/// entirely.
+/// Tradeoff / residual: bounding detached workers turns stalls into
+/// process-wide admission contention. If `MAX_CONCURRENT_RESOLVERS` OS
+/// lookups are stuck, a subsequent healthy hostname lookup can wait for a slot
+/// until its deadline and fail `TimedOut` without ever starting its resolver
+/// call. A slot is released only when the blocking OS resolver call returns,
+/// and waiting for a slot never extends beyond the caller's overall deadline
+/// (so the connect timeline stays bounded). Direct IP literals bypass
+/// resolution entirely and take neither a slot nor any of this admission
+/// contention.
+///
+/// There is no low-risk cancellation or fairness fix with std-only blocking
+/// resolution: stalled workers cannot be preempted, the limiter cannot tell a
+/// stuck lookup from a healthy one before the OS returns, and allowing overflow
+/// workers or an inline fallback would either reintroduce unbounded worker
+/// growth or let one blocking call exceed the caller's deadline. Callers that
+/// need guaranteed lookup progress should prefer IP literals where possible.
 const MAX_CONCURRENT_RESOLVERS: usize = 8;
 
 struct ResolverLimiter {
