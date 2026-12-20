@@ -181,11 +181,14 @@ impl EventShared {
 }
 
 /// Best-effort host `/cancel` cleanup for a start attempt, armed around
-/// launch and startup. Post-launch startup failures have a confirmed armed host
-/// session; a launch error is unconfirmed (the host may have committed despite
-/// a client-side timeout/error). Both run cleanup cancel while the
-/// per-cancellation-target startup lease is held; cancel errors are ignored and
-/// the original launch/start error is preserved. Disarm on success.
+/// launch and startup. Post-launch startup failures have a confirmed host
+/// session; an unconfirmed launch error (transport/TLS/timeout, malformed
+/// response, or missing session URL) may have committed despite the error, so
+/// both run cleanup cancel while the per-cancellation-target startup lease is
+/// held; cancel errors are ignored and the original launch/start error is
+/// preserved. A definitive launch rejection (host responded launch refused, or
+/// the request was never sent) did not commit a host session, so it disarms the
+/// guard and must not send another cancel. Disarm on success too.
 ///
 /// The protocol's `/cancel` identifies only `uniqueid` (and the destination
 /// host/HTTPS port), with no attempt or session token, so this cleanup cancel
@@ -217,6 +220,45 @@ impl Drop for StartupCancel<'_> {
         if self.armed {
             let _ = self.client.cancel_with_timeout(CANCEL_TIMEOUT);
         }
+    }
+}
+
+/// Attempts at the initial stale-session `/cancel` before launch. A cumulative
+/// connect+TLS handshake deadline can expire before the request is written;
+/// one bounded retry lets recovered connectivity clear the stale session so
+/// `/launch` does not fail with "app already running". Each attempt keeps the
+/// paired client's normal request deadline, and cleanup/shutdown cancellation
+/// still uses `CANCEL_TIMEOUT`.
+const STALE_CANCEL_ATTEMPTS: usize = 2;
+
+/// Retry the stale-session cancel a bounded number of times, stopping at the
+/// first success and returning the last error if every attempt fails.
+fn clear_stale_session_with(mut cancel: impl FnMut() -> crate::Result<()>) -> crate::Result<()> {
+    let mut result: crate::Result<()> = Ok(());
+    for _ in 0..STALE_CANCEL_ATTEMPTS {
+        result = cancel();
+        if result.is_ok() {
+            break;
+        }
+    }
+    result
+}
+
+fn clear_stale_session(client: &crate::launch::PairedClient) -> crate::Result<()> {
+    clear_stale_session_with(|| client.cancel())
+}
+
+/// Preserve the launch error and, when the initial stale-session cancel could
+/// not be confirmed, include that failure instead of hiding it.
+fn with_stale_cancel_context(
+    launch_error: crate::Error,
+    stale_cancel: &crate::Result<()>,
+) -> crate::Error {
+    match stale_cancel {
+        Ok(()) => launch_error,
+        Err(cancel_error) => crate::Error::Protocol(format!(
+            "{launch_error}; stale host session cancel failed: {cancel_error}"
+        )),
     }
 }
 
@@ -1113,6 +1155,7 @@ impl StreamSession {
         announce: &crate::rtsp::AnnounceConfig,
         events: EventSender,
     ) -> crate::Result<Self> {
+        use crate::launch::LaunchFailure;
         use crate::rtsp::RtspClient;
         use std::net::{SocketAddr, ToSocketAddrs};
         use std::sync::atomic::{AtomicBool, AtomicU32};
@@ -1134,13 +1177,29 @@ impl StreamSession {
 
         // Clear any stale session first (e.g. a prior client that didn't tear
         // down cleanly) so launch doesn't 400 with "app already running". A
-        // production client would `resume()` an owned session instead.
-        let _ = client.cancel();
-        // Arm cleanup before launch: a launch error is unconfirmed (the host
-        // may have committed despite a client-side timeout/error), so cancel
-        // best-effort while still holding the lease; the original error wins.
+        // production client would `resume()` an owned session instead. Retry
+        // once because a cumulative connect+TLS deadline can expire before the
+        // first request is written; keep any failure so a later launch error
+        // reports both instead of hiding why the stale session was not cleared.
+        let stale_cancel = clear_stale_session(&client);
+        // Arm cleanup before launch: a definitive launch rejection did not
+        // commit a host session, so disarm instead of sending a second cancel
+        // (it could stop a successor launched by an outside caller); an
+        // unconfirmed launch error may have committed, so keep the guard armed
+        // to cancel best-effort while still holding the lease. The original
+        // launch/start error wins (with stale-cancel context when needed).
         let mut startup_cancel = StartupCancel::new(&client);
-        let session = client.launch(app_id, launch)?;
+        let session = match client.launch_attempt(app_id, launch) {
+            Ok(session) => session,
+            Err(failure) => {
+                let rejected = matches!(&failure, LaunchFailure::Rejected(_));
+                let err = with_stale_cancel_context(failure.into_error(), &stale_cancel);
+                if rejected {
+                    startup_cancel.disarm();
+                }
+                return Err(err);
+            }
+        };
         // The launch response's `rtsp_url` carries the HOST's own view of its
         // address — e.g. a VM's internal 192.168.122.x behind the box's NAT, which
         // the client can't reach. Reconnect RTSP at the address we actually dialed
@@ -2266,6 +2325,60 @@ mod tests {
             StartupLeaseGuard::acquire_with_timeout(key, Duration::from_millis(200), || {})
                 .expect("lease free after owner drop");
         drop(reacquired);
+    }
+
+    #[test]
+    fn stale_session_cancel_retries_are_bounded() {
+        // Every attempt fails: at most STALE_CANCEL_ATTEMPTS are made and the
+        // last error is returned.
+        let mut calls = 0;
+        let err = clear_stale_session_with(|| {
+            calls += 1;
+            Err(crate::Error::Protocol(format!("cancel attempt {calls}")))
+        })
+        .expect_err("all stale-cancel attempts must fail");
+        assert_eq!(calls, STALE_CANCEL_ATTEMPTS);
+        assert!(err.to_string().contains("cancel attempt 2"));
+
+        // Recovery on retry stops immediately after success.
+        let mut calls = 0;
+        let result = clear_stale_session_with(|| {
+            calls += 1;
+            if calls == 1 {
+                Err(crate::Error::Protocol("handshake missed deadline".into()))
+            } else {
+                Ok(())
+            }
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, 2, "retry stops once the stale cancel succeeds");
+
+        // A successful first attempt is not retried.
+        let mut calls = 0;
+        let result = clear_stale_session_with(|| {
+            calls += 1;
+            Ok(())
+        });
+        assert!(result.is_ok());
+        assert_eq!(calls, 1);
+    }
+
+    #[test]
+    fn stale_cancel_failure_is_reported_with_launch_error() {
+        let launch_error = crate::Error::Protocol("launch failed: status 400".into());
+        let stale_failed = Err(crate::Error::Protocol(
+            "connect+TLS handshake timed out".into(),
+        ));
+        let combined = with_stale_cancel_context(launch_error, &stale_failed).to_string();
+        assert!(combined.contains("launch failed: status 400"));
+        assert!(combined.contains("connect+TLS handshake timed out"));
+
+        let launch_error = crate::Error::Protocol("launch failed: status 400".into());
+        let combined = with_stale_cancel_context(launch_error, &Ok(())).to_string();
+        assert_eq!(
+            combined, "protocol error: launch failed: status 400",
+            "a confirmed stale cancel leaves the launch error unchanged"
+        );
     }
 
     fn session_for_shutdown_test() -> StreamSession {

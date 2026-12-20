@@ -314,6 +314,9 @@ impl fmt::Display for ClientStats {
 /// Source of live cumulative network counters for the active session.
 type LiveNetSnapshot = Arc<dyn Fn() -> NetStats + Send + Sync>;
 
+/// Source of live cumulative reassembly counters for the active session.
+type LiveReassemblySnapshot = Arc<dyn Fn() -> ReassemblyStats + Send + Sync>;
+
 /// Mutable measurement state shared between the pipeline and the embedder.
 struct StatsState {
     started: Instant,
@@ -326,6 +329,8 @@ struct StatsState {
     reassembly: ReassemblyStats,
     /// Counter baselines taken at the last reset (the sources are cumulative).
     reassembly_base: ReassemblyStats,
+    /// Live counter source for reassembly snapshots/reset boundaries.
+    live_reassembly: Option<LiveReassemblySnapshot>,
     net: NetStats,
     net_base: NetStats,
     /// Start of the network bytes/bitrate window (installed source baseline).
@@ -369,6 +374,7 @@ impl StatsState {
             decoder_lag: [0; 4],
             reassembly: ReassemblyStats::default(),
             reassembly_base: ReassemblyStats::default(),
+            live_reassembly: None,
             net: NetStats::default(),
             net_base: NetStats::default(),
             net_started: now,
@@ -417,10 +423,35 @@ impl StatsState {
         self.live_audio = Some(handle);
     }
 
+    fn set_live_reassembly(&mut self, snapshot: LiveReassemblySnapshot) {
+        let current = {
+            let snapshot: &(dyn Fn() -> ReassemblyStats + Send + Sync) = &*snapshot;
+            snapshot()
+        };
+        self.reassembly = current;
+        self.reassembly_base = current;
+        self.live_reassembly = Some(snapshot);
+    }
+
+    fn sample_reassembly(
+        live: &Option<LiveReassemblySnapshot>,
+        fallback: ReassemblyStats,
+    ) -> ReassemblyStats {
+        match live {
+            Some(snapshot) => {
+                let snapshot: &(dyn Fn() -> ReassemblyStats + Send + Sync) = &**snapshot;
+                snapshot()
+            }
+            None => fallback,
+        }
+    }
+
     /// Publish the frozen final counters captured after the session workers
     /// stop: network, reassembly, and dropped audio share this one update so a
     /// snapshot taken between teardown and the next periodic refresh sees the
-    /// same final sample across all cumulative counters.
+    /// same final sample across all cumulative counters. Clearing the live
+    /// reassembly source makes later snapshots use this frozen sample against
+    /// the reset/start baseline, just like the network and audio counters.
     fn publish_final(
         &mut self,
         final_stats: session::ShutdownNetStats,
@@ -436,6 +467,7 @@ impl StatsState {
                 .saturating_duration_since(self.net_started),
         );
         self.live_net = None;
+        self.live_reassembly = None;
         self.live_audio = None;
     }
 
@@ -456,10 +488,18 @@ impl StatsState {
             Some(handle) => handle.load(Ordering::Relaxed),
             None => self.audio_dropped,
         };
+        let live_reassembly = self.live_reassembly.clone();
+        // Start with a fresh reassembly window: sample the live producer at
+        // this boundary (or zero when no live source is installed) so both
+        // current and baseline match the reset instant.
+        let reassembly = Self::sample_reassembly(&live_reassembly, ReassemblyStats::default());
         *self = Self::new();
         self.codec = codec;
         self.resolution = resolution;
         self.rtt = rtt;
+        self.reassembly = reassembly;
+        self.reassembly_base = reassembly;
+        self.live_reassembly = live_reassembly;
         self.net = net;
         self.net_base = net_base;
         self.net_started = net_started;
@@ -471,9 +511,9 @@ impl StatsState {
 
     fn reset(&mut self) {
         let (codec, resolution, rtt) = (self.codec, self.resolution, self.rtt);
-        let (reassembly, live_net, live_audio) = (
-            self.reassembly,
+        let (live_net, live_reassembly, live_audio) = (
             self.live_net.clone(),
+            self.live_reassembly.clone(),
             self.live_audio.clone(),
         );
         // Capture the live counters and network timestamp at the reset
@@ -488,6 +528,7 @@ impl StatsState {
             }
             None => self.net,
         };
+        let reassembly = Self::sample_reassembly(&live_reassembly, self.reassembly);
         let audio_dropped = match &live_audio {
             Some(handle) => handle.load(Ordering::Relaxed),
             None => self.audio_dropped,
@@ -498,6 +539,7 @@ impl StatsState {
         self.rtt = rtt;
         self.reassembly = reassembly;
         self.reassembly_base = reassembly;
+        self.live_reassembly = live_reassembly;
         self.net = net;
         self.net_base = net;
         self.net_started = net_started;
@@ -508,7 +550,11 @@ impl StatsState {
     }
 
     fn snapshot(&self) -> ClientStats {
-        let (r, b) = (&self.reassembly, &self.reassembly_base);
+        // While a session is live, read its current cumulative reassembly
+        // counters so packets processed since the last periodic refresh are
+        // included; after shutdown the stored final sample is authoritative.
+        let reassembly = Self::sample_reassembly(&self.live_reassembly, self.reassembly);
+        let (r, b) = (&reassembly, &self.reassembly_base);
         // While a session is live, read its current cumulative counters so
         // drops since the last periodic refresh are included. After shutdown
         // the stored final sample is authoritative.
@@ -981,8 +1027,15 @@ impl Pipeline {
         // closure so teardown can publish their final values alongside the
         // frozen network sample, including on early-exit paths.
         let mut dep = Depacketizer::new(codec).gate_on_keyframes(true);
+        // Publish depacketizer counters after every push so reset/snapshot see
+        // the live reassembly producer instead of the last periodic sample.
+        let reassembly = Arc::new(Mutex::new(dep.stats()));
         let audio_dropped = Arc::new(AtomicU64::new(0));
         if let Ok(mut st) = self.stats.lock() {
+            let source = reassembly.clone();
+            let snapshot: LiveReassemblySnapshot =
+                Arc::new(move || *source.lock().unwrap_or_else(|e| e.into_inner()));
+            st.set_live_reassembly(snapshot);
             st.set_live_audio(audio_dropped.clone());
         }
 
@@ -1015,7 +1068,15 @@ impl Pipeline {
                 };
                 match event {
                     Some(SessionEvent::Video { at, data }) => {
-                        let au = dep.push_at(&data, at);
+                        let au = {
+                            // Hold the live snapshot lock across the push so a
+                            // concurrent reset samples either before this packet
+                            // or after its counters, with no stale baseline gap.
+                            let mut snapshot = reassembly.lock().unwrap_or_else(|e| e.into_inner());
+                            let au = dep.push_at(&data, at);
+                            *snapshot = dep.stats();
+                            au
+                        };
                         sess.recycle(data);
                         if let Some(loss) = dep.take_loss() {
                             loss_window = loss_window.saturating_add(loss.frames() as i32);
@@ -1450,6 +1511,162 @@ mod tests {
         let snap = st.snapshot();
         assert_eq!(snap.net.video_packets, 2);
         assert_eq!(snap.net.dropped_media_packets, 4);
+    }
+
+    #[test]
+    fn reset_uses_live_reassembly_boundary_not_last_refresh() {
+        let live = Arc::new(Mutex::new(ReassemblyStats {
+            packets: 20,
+            frames_lost: 10,
+            ..ReassemblyStats::default()
+        }));
+        let mut st = StatsState::new();
+        {
+            let live = live.clone();
+            let snapshot: LiveReassemblySnapshot = Arc::new(move || *live.lock().unwrap());
+            st.set_live_reassembly(snapshot);
+        }
+        // The producer advances after the last periodic refresh, leaving the
+        // stored refresh sample stale.
+        {
+            let mut live = live.lock().unwrap();
+            live.packets = 30;
+            live.frames_lost = 12;
+        }
+        st.reassembly = ReassemblyStats {
+            packets: 25,
+            frames_lost: 4,
+            ..ReassemblyStats::default()
+        };
+        let old_started = Instant::now() - Duration::from_secs(10);
+        st.started = old_started;
+        st.reset();
+        assert!(st.started > old_started, "decoder window elapsed resets");
+        let at_reset = st.snapshot();
+        assert_eq!(at_reset.reassembly.packets, 0);
+        assert_eq!(at_reset.reassembly.frames_lost, 0);
+        assert!(
+            st.live_reassembly.is_some(),
+            "reset preserves the live source"
+        );
+
+        {
+            let mut live = live.lock().unwrap();
+            live.packets = 33;
+            live.frames_lost = 13;
+        }
+        // Snapshot reads the live reassembly source even before the next
+        // periodic refresh, relative to the live reset boundary.
+        let snap = st.snapshot();
+        assert_eq!(snap.reassembly.packets, 3);
+        assert_eq!(snap.reassembly.frames_lost, 1);
+    }
+
+    #[test]
+    fn start_reset_samples_live_reassembly_boundary() {
+        let live = Arc::new(Mutex::new(ReassemblyStats {
+            packets: 6,
+            frames_lost: 2,
+            ..ReassemblyStats::default()
+        }));
+        let mut st = StatsState::new();
+        st.reassembly = ReassemblyStats {
+            packets: 4,
+            frames_lost: 1,
+            ..ReassemblyStats::default()
+        };
+        {
+            let live = live.clone();
+            let snapshot: LiveReassemblySnapshot = Arc::new(move || *live.lock().unwrap());
+            st.set_live_reassembly(snapshot);
+        }
+        {
+            let mut live = live.lock().unwrap();
+            live.packets = 8;
+            live.frames_lost = 3;
+        }
+        st.reset_for_start();
+        let at_start = st.snapshot();
+        assert_eq!(at_start.reassembly.packets, 0);
+        assert_eq!(at_start.reassembly.frames_lost, 0);
+        assert!(
+            st.live_reassembly.is_some(),
+            "start reset preserves the live source"
+        );
+
+        {
+            let mut live = live.lock().unwrap();
+            live.packets = 10;
+            live.frames_lost = 4;
+        }
+        let snap = st.snapshot();
+        assert_eq!(snap.reassembly.packets, 2);
+        assert_eq!(snap.reassembly.frames_lost, 1);
+    }
+
+    #[test]
+    fn final_reassembly_publish_honors_reset_boundary() {
+        let live = Arc::new(Mutex::new(ReassemblyStats {
+            packets: 10,
+            frames_lost: 5,
+            ..ReassemblyStats::default()
+        }));
+        let mut st = StatsState::new();
+        {
+            let live = live.clone();
+            let snapshot: LiveReassemblySnapshot = Arc::new(move || *live.lock().unwrap());
+            st.set_live_reassembly(snapshot);
+        }
+        {
+            let mut live = live.lock().unwrap();
+            live.packets = 12;
+            live.frames_lost = 8;
+        }
+        st.reset(); // baseline 12 / 8
+        assert_eq!(st.snapshot().reassembly.frames_lost, 0);
+
+        // Counters advance after the reset; the stored periodic sample lags.
+        {
+            let mut live = live.lock().unwrap();
+            live.packets = 20;
+            live.frames_lost = 11;
+        }
+        st.reassembly = ReassemblyStats {
+            packets: 17,
+            frames_lost: 9,
+            ..ReassemblyStats::default()
+        };
+        let before_final = st.snapshot();
+        assert_eq!(before_final.reassembly.packets, 8);
+        assert_eq!(before_final.reassembly.frames_lost, 3);
+
+        let net_started = Instant::now() - Duration::from_secs(1);
+        st.net_started = net_started;
+        st.publish_final(
+            session::ShutdownNetStats {
+                net: NetStats::default(),
+                captured_at: net_started,
+            },
+            ReassemblyStats {
+                packets: 21,
+                frames_lost: 12,
+                ..ReassemblyStats::default()
+            },
+            0,
+        );
+        // Mutating the producer after final publish must not affect stats.
+        {
+            let mut live = live.lock().unwrap();
+            live.packets = 99;
+            live.frames_lost = 99;
+        }
+        assert!(st.live_reassembly.is_none());
+        let snap = st.snapshot();
+        assert_eq!(snap.reassembly.packets, 9);
+        assert_eq!(snap.reassembly.frames_lost, 4);
+        let again = st.snapshot();
+        assert_eq!(again.reassembly.packets, 9);
+        assert_eq!(again.reassembly.frames_lost, 4);
     }
 
     #[test]

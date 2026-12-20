@@ -58,6 +58,30 @@ pub struct Session {
     pub rikey_id: i32,
 }
 
+/// Why a `/launch` attempt failed, so startup can decide whether a cleanup
+/// `/cancel` is safe. The protocol identifies `/cancel` only by `uniqueid`, so
+/// cleanup must not run when the host definitively refused the launch (it could
+/// cancel another caller's session). Unconfirmed outcomes keep the cleanup guard
+/// armed because the host may have committed despite the error.
+#[derive(Debug)]
+pub(crate) enum LaunchFailure {
+    /// The host explicitly rejected the launch (non-200 protocol
+    /// `status_code`, or an HTTP 4xx response), or the request was never sent:
+    /// this attempt definitely did not commit a host session.
+    Rejected(crate::Error),
+    /// Transport/TLS/timeout, malformed/partial response, or a 200 response
+    /// without a session URL: the host may have committed a session.
+    Unconfirmed(crate::Error),
+}
+
+impl LaunchFailure {
+    pub(crate) fn into_error(self) -> crate::Error {
+        match self {
+            Self::Rejected(e) | Self::Unconfirmed(e) => e,
+        }
+    }
+}
+
 /// Authenticated GameStream client over mTLS for a single paired host.
 pub struct PairedClient {
     https: HttpsClient,
@@ -125,11 +149,29 @@ impl PairedClient {
     /// `/launch` — start a fresh session for `app_id`. Generates the RI key/IV and
     /// returns the session (RTSP URL + the crypto material to reuse downstream).
     pub fn launch(&self, app_id: &str, config: &LaunchConfig) -> crate::Result<Session> {
-        let rikey: [u8; 16] = random_bytes()?;
-        let rikey_id = i32::from_le_bytes(random_bytes::<4>()?);
+        self.launch_attempt(app_id, config)
+            .map_err(LaunchFailure::into_error)
+    }
+
+    /// Like [`launch`](Self::launch), but preserves whether the failure was a
+    /// definitive non-commit rejection or an unconfirmed outcome so startup
+    /// cleanup only cancels when the host may have committed a session.
+    pub(crate) fn launch_attempt(
+        &self,
+        app_id: &str,
+        config: &LaunchConfig,
+    ) -> std::result::Result<Session, LaunchFailure> {
+        let rikey: [u8; 16] = random_bytes().map_err(LaunchFailure::Rejected)?;
+        let rikey_id = i32::from_le_bytes(random_bytes::<4>().map_err(LaunchFailure::Rejected)?);
         let path = launch_query("/launch", &self.uniqueid, app_id, config, &rikey, rikey_id);
-        let resp = self.get(&path)?;
-        parse_session(&resp.body, rikey, rikey_id)
+        let resp = self
+            .https
+            .get(&self.host, self.https_port, &path, self.timeout)
+            .map_err(LaunchFailure::Unconfirmed)?;
+        if resp.status != 200 {
+            return Err(launch_http_failure(&path, resp.status));
+        }
+        parse_session_attempt(&resp.body, rikey, rikey_id)
     }
 
     /// `/resume` — rejoin a session already running on the host.
@@ -185,19 +227,46 @@ fn launch_query(
     )
 }
 
+/// Classify a non-200 HTTP response to `/launch`. A 4xx is an explicit
+/// refusal; 5xx/other statuses leave the launch outcome unconfirmed.
+fn launch_http_failure(path: &str, status: u16) -> LaunchFailure {
+    let err = crate::Error::Protocol(format!("{path}: HTTP {status}"));
+    if (400..500).contains(&status) {
+        LaunchFailure::Rejected(err)
+    } else {
+        LaunchFailure::Unconfirmed(err)
+    }
+}
+
 /// Parse a `/launch` or `/resume` response into a [`Session`].
 fn parse_session(xml: &[u8], rikey: [u8; 16], rikey_id: i32) -> crate::Result<Session> {
-    let f = crate::xml::parse_flat(xml)?;
+    parse_session_attempt(xml, rikey, rikey_id).map_err(LaunchFailure::into_error)
+}
+
+fn parse_session_attempt(
+    xml: &[u8],
+    rikey: [u8; 16],
+    rikey_id: i32,
+) -> std::result::Result<Session, LaunchFailure> {
+    let f = crate::xml::parse_flat(xml).map_err(LaunchFailure::Unconfirmed)?;
     if f.status_code != Some(200) {
-        return Err(crate::Error::Protocol(format!(
+        let err = crate::Error::Protocol(format!(
             "launch failed: status {:?} {}",
             f.status_code,
             f.status_message.as_deref().unwrap_or("")
-        )));
+        ));
+        return Err(match f.status_code {
+            Some(_) => LaunchFailure::Rejected(err),
+            None => LaunchFailure::Unconfirmed(err),
+        });
     }
     let rtsp_url = f
         .get("sessionUrl0")
-        .ok_or_else(|| crate::Error::Protocol("launch: no <sessionUrl0> in response".into()))?
+        .ok_or_else(|| {
+            LaunchFailure::Unconfirmed(crate::Error::Protocol(
+                "launch: no <sessionUrl0> in response".into(),
+            ))
+        })?
         .to_string();
     Ok(Session {
         rtsp_url,
@@ -315,6 +384,41 @@ mod tests {
     fn launch_failure_is_an_error() {
         let xml = br#"<root status_code="404" status_message="Failed to start the specified application"><gamesession>0</gamesession></root>"#;
         assert!(parse_session(xml, [0u8; 16], 0).is_err());
+    }
+
+    #[test]
+    fn launch_status_failure_is_a_definitive_rejection() {
+        let xml = br#"<root status_code="404" status_message="Failed to start the specified application"><gamesession>0</gamesession></root>"#;
+        match parse_session_attempt(xml, [0u8; 16], 0) {
+            Err(LaunchFailure::Rejected(_)) => {}
+            other => panic!("expected a definitive launch rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn launch_http_status_classification() {
+        assert!(matches!(
+            launch_http_failure("/launch", 404),
+            LaunchFailure::Rejected(_)
+        ));
+        assert!(matches!(
+            launch_http_failure("/launch", 503),
+            LaunchFailure::Unconfirmed(_)
+        ));
+    }
+
+    #[test]
+    fn launch_parse_and_missing_url_failures_are_unconfirmed() {
+        let malformed = br#"<root status_code="200">"#;
+        match parse_session_attempt(malformed, [0u8; 16], 0) {
+            Err(LaunchFailure::Unconfirmed(_)) => {}
+            other => panic!("expected an unconfirmed parse failure, got {other:?}"),
+        }
+        let missing_url = br#"<root status_code="200"><gamesession>1</gamesession></root>"#;
+        match parse_session_attempt(missing_url, [0u8; 16], 0) {
+            Err(LaunchFailure::Unconfirmed(_)) => {}
+            other => panic!("expected an unconfirmed missing-URL failure, got {other:?}"),
+        }
     }
 
     #[test]
