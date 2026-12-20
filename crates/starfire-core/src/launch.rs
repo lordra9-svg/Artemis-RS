@@ -126,21 +126,11 @@ impl PairedClient {
         path: &str,
         timeout: Duration,
     ) -> crate::Result<crate::discovery::HttpResponse> {
-        self.get_within_classified(path, timeout)
-            .map_err(RequestFailure::into_error)
-    }
-
-    fn get_within_classified(
-        &self,
-        path: &str,
-        timeout: Duration,
-    ) -> std::result::Result<crate::discovery::HttpResponse, RequestFailure> {
-        let resp = self
-            .https
-            .get_with_phase(&self.host, self.https_port, path, timeout)?;
+        let resp = self.https.get(&self.host, self.https_port, path, timeout)?;
         if resp.status != 200 {
-            return Err(RequestFailure::possibly_sent(crate::Error::Protocol(
-                format!("{path}: HTTP {}", resp.status),
+            return Err(crate::Error::Protocol(format!(
+                "{path}: HTTP {}",
+                resp.status
             )));
         }
         Ok(resp)
@@ -199,14 +189,6 @@ impl PairedClient {
     /// `/cancel` — terminate the running session.
     pub fn cancel(&self) -> crate::Result<()> {
         self.get(&format!("/cancel?uniqueid={}", self.uniqueid))?;
-        Ok(())
-    }
-
-    /// `/cancel` attempt for startup stale-session cleanup that preserves
-    /// whether the request was definitely not sent, so only pre-write failures
-    /// are retried.
-    pub(crate) fn cancel_attempt(&self) -> std::result::Result<(), RequestFailure> {
-        self.get_within_classified(&format!("/cancel?uniqueid={}", self.uniqueid), self.timeout)?;
         Ok(())
     }
 

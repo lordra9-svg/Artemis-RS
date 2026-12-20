@@ -95,6 +95,13 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   (case-insensitive DNS name, canonical IP literal) + HTTPS port + `uniqueid` so
   same-process attempts to the same cancellation target serialize across stale
   cancel, launch, and cleanup; different hosts/ports or uniqueids do not block.
+- **No pre-launch stale-cancel retry:** startup sends the initial stale-session
+  `/cancel` at most once. Retrying after a failed attempt (even a pre-write
+  connect/TLS failure) is unsafe: once connectivity returns, another authorized
+  caller outside the process-local lease may have started a session under the
+  same pairing, and a uniqueid-only `/cancel` cannot tell that successor from
+  the stale session. The failed attempt's error is kept and reported alongside a
+  later launch error instead of being retried.
 - **Residual:** another process (or code outside that process-local lease) using
   the same paired identity and host/HTTPS port can still have its successor
   session stopped by failed-start cleanup. Fixing that needs a host/protocol

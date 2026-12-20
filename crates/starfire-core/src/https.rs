@@ -28,7 +28,8 @@ pub struct HttpsClient {
 /// reached the host. Callers use this to tell a definite pre-write failure
 /// (name/TLS setup, connect, handshake) apart from an ambiguous post-write
 /// failure (request write started, response read failed), which matters for
-/// non-idempotent actions like `/launch` and stale-session `/cancel` cleanup.
+/// non-idempotent actions like `/launch` (definitive rejection vs unconfirmed
+/// commit for startup cleanup).
 #[derive(Debug)]
 pub(crate) struct RequestFailure {
     error: crate::Error,
