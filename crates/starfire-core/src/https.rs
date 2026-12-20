@@ -138,9 +138,9 @@ impl HttpsClient {
     /// fixed response slice would merely move the cliff to slower responses
     /// while shortening valid connect/TLS paths; the protocol defines neither
     /// a host response-time bound nor a session-scoped cancel token. The single
-    /// cumulative deadline is therefore deliberate: callers that can tolerate a
-    /// longer bounded launch may choose a larger timeout, and startup cleanup
-    /// must still resolve an ambiguous post-write outcome.
+    /// cumulative deadline is therefore deliberate; the paired-client launch
+    /// path uses a fixed 15-second request timeout with no public override, and
+    /// startup cleanup must still resolve an ambiguous post-write outcome.
     pub(crate) fn get_with_phase(
         &self,
         host: &str,

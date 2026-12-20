@@ -117,8 +117,9 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   response-time bound or session-scoped cancel token; carving a larger fixed
   response slice out of the same deadline would only move the cliff to slower
   responses while shortening valid connect/TLS paths. The single bounded
-  deadline is kept deliberately; callers that can tolerate a longer bounded
-  launch may choose a larger request timeout.
+  deadline is kept deliberately; the paired-client request timeout is fixed at
+  15 s with no public override, and startup cleanup still resolves an ambiguous
+  post-write outcome.
 
 ## Output of this phase
 

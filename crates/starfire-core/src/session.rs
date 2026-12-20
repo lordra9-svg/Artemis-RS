@@ -116,6 +116,10 @@ const CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Maximum time a start attempt waits for another attempt's startup lease on
 /// the same cancellation target before failing instead of blocking forever.
 const STARTUP_LEASE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+/// Maximum time teardown cancellation waits for a transient same-target
+/// lifecycle lease before giving up without recording cancellation, so a later
+/// shutdown/Drop can retry instead of losing the host cancel permanently.
+const CANCEL_LEASE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Bounded session-event queue capacity: enough for a keyframe-sized burst
 /// while the consumer is briefly busy, without unbounded growth if it stalls.
 const EVENT_QUEUE_CAPACITY: usize = 4096;
@@ -319,19 +323,6 @@ impl StartupLeaseGuard {
         Self::acquire_with_timeout(key, STARTUP_LEASE_WAIT_TIMEOUT, || {})
     }
 
-    /// Acquire only if no same-target startup or teardown holds the lease.
-    /// Shutdown cancellation uses this so it can neither block behind nor race
-    /// an in-progress same-target lifecycle operation.
-    fn try_acquire(key: StartupLeaseKey) -> Option<Self> {
-        let (lock, _) = startup_leases();
-        let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
-        if active.contains(&key) {
-            return None;
-        }
-        active.insert(key.clone());
-        Some(Self { key })
-    }
-
     fn acquire_with(key: StartupLeaseKey, on_wait: impl FnMut()) -> crate::Result<Self> {
         Self::acquire_with_timeout(key, STARTUP_LEASE_WAIT_TIMEOUT, on_wait)
     }
@@ -416,7 +407,6 @@ impl SessionOwner {
         Self { key, generation }
     }
 
-    #[cfg(test)]
     fn is_current(&self) -> bool {
         session_owners()
             .lock()
@@ -1465,23 +1455,46 @@ impl StreamSession {
     /// session. Returns true only when this call was the current ownership
     /// generation for the cancellation target and attempted `/cancel`; a stale
     /// handle superseded by a replacement skips both cancellation and ownership
-    /// removal. Kept private so cancellation stays ordered with teardown (see
+    /// removal without blocking on or touching the startup lease. Kept private
+    /// so cancellation stays ordered with teardown (see
     /// [`Self::shutdown_with`]).
     fn cancel_host(&mut self) -> bool {
+        self.cancel_host_with_lease_timeout(CANCEL_LEASE_WAIT_TIMEOUT, || {})
+    }
+
+    fn cancel_host_with_lease_timeout(
+        &mut self,
+        lease_timeout: std::time::Duration,
+        on_wait: impl FnMut(),
+    ) -> bool {
         let _ = self.stop_workers();
         if self.cancel_requested {
             return false;
         }
-        self.cancel_requested = true;
-        // Serialize cancellation with same-target startup/teardown. If another
-        // lifecycle operation holds the lease, skip rather than block or race a
-        // possibly newer session; a busy startup performs its own stale cancel.
-        let Some(_lease) = StartupLeaseGuard::try_acquire(self.owner.key.clone()) else {
+        // A superseded handle's decision is final and must not block on the
+        // lease another handle may hold or disturb that handle's ownership.
+        if !self.owner.is_current() {
+            self.cancel_requested = true;
+            return false;
+        }
+        // Serialize cancellation with same-target startup/teardown. Briefly
+        // held leases (for example while a stale handle notices it was
+        // superseded) must not make the current owner lose its cancel forever,
+        // so wait boundedly for the lease to become available and then re-check
+        // ownership under it. A replacement/startup wins via that check; a
+        // failed startup releases the lease and lets the current owner cancel
+        // the old session. On timeout cancellation was not attempted, so leave
+        // `cancel_requested` false for a later shutdown/Drop retry.
+        let Ok(_lease) =
+            StartupLeaseGuard::acquire_with_timeout(self.owner.key.clone(), lease_timeout, on_wait)
+        else {
             return false;
         };
         if !self.owner.release_if_current() {
+            self.cancel_requested = true;
             return false;
         }
+        self.cancel_requested = true;
         // Bounded overall deadline; best effort cancellation, host state is not
         // confirmed here. The startup lease stays held across the request so a
         // replacement cannot register while this owner's cancel is in flight.
@@ -2661,6 +2674,136 @@ mod tests {
         assert!(outcome.4, "replacement drop must clear its own ownership");
         handle.join().unwrap();
         assert!(owner_generation(&key).is_none());
+    }
+
+    #[test]
+    fn current_owner_waits_out_transient_lease_and_cancels() {
+        let key = lease_key("shutdown-transient-lease-id", "127.0.0.1", 0);
+        let mut sess = session_for_shutdown_test_with_key(key.clone());
+        let transient = StartupLeaseGuard::acquire(key.clone()).expect("transient lease");
+        let (release_tx, release_rx) = mpsc::channel();
+        let releaser = std::thread::spawn(move || {
+            release_rx
+                .recv_timeout(Duration::from_secs(2))
+                .expect("cancel_host must wait for the occupied lease");
+            drop(transient);
+        });
+        let mut signal = Some(release_tx);
+        let attempted = sess.cancel_host_with_lease_timeout(Duration::from_secs(2), || {
+            if let Some(tx) = signal.take() {
+                let _ = tx.send(());
+            }
+        });
+        assert!(
+            attempted,
+            "current owner must cancel after a transient lease is released"
+        );
+        releaser.join().unwrap();
+        assert!(sess.cancel_requested);
+        assert!(
+            !sess.owner.is_current(),
+            "cancellation releases the current owner after acquiring the lease"
+        );
+        assert!(owner_generation(&key).is_none());
+    }
+
+    #[test]
+    fn superseded_owner_skips_without_blocking_on_held_lease() {
+        let key = lease_key("shutdown-superseded-held-lease-id", "127.0.0.1", 0);
+        let mut old = session_for_shutdown_test_with_key(key.clone());
+        let replacement = SessionOwner::register(key.clone());
+        let held = StartupLeaseGuard::acquire(key.clone()).expect("held lease");
+        let started = Instant::now();
+        assert!(
+            !old.cancel_host(),
+            "superseded owner must skip without waiting for the lease"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "stale cancel must not block on the lease"
+        );
+        assert!(old.cancel_requested);
+        assert!(replacement.is_current());
+        assert!(
+            StartupLeaseGuard::acquire_with_timeout(key.clone(), Duration::from_millis(20), || {})
+                .is_err(),
+            "skipping stale cancel must leave the held lease intact"
+        );
+        drop(held);
+        drop(old);
+        assert!(replacement.is_current());
+        drop(replacement);
+        assert!(owner_generation(&key).is_none());
+    }
+
+    #[test]
+    fn current_owner_superseded_while_waiting_skips_cancel() {
+        let key = lease_key("shutdown-wait-superseded-id", "127.0.0.1", 0);
+        let old = session_for_shutdown_test_with_key(key.clone());
+        let transient = StartupLeaseGuard::acquire(key.clone()).expect("transient lease");
+        let (wait_tx, wait_rx) = mpsc::channel();
+        let handle = std::thread::spawn(move || {
+            let mut old = old;
+            let mut wait_tx = Some(wait_tx);
+            let attempted = old.cancel_host_with_lease_timeout(Duration::from_secs(2), || {
+                if let Some(tx) = wait_tx.take() {
+                    let _ = tx.send(());
+                }
+            });
+            (attempted, old)
+        });
+        wait_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("cancel_host must wait on the transient lease");
+        let replacement = SessionOwner::register(key.clone());
+        drop(transient);
+        let (attempted, old) = handle.join().unwrap();
+        assert!(
+            !attempted,
+            "a replacement registered while waiting must win cancellation"
+        );
+        assert!(old.cancel_requested);
+        assert!(replacement.is_current());
+        assert!(
+            owner_generation(&key).is_some_and(|generation| generation != old.owner.generation),
+            "re-evaluating ownership must leave the replacement generation owned"
+        );
+        drop(old);
+        assert!(replacement.is_current());
+        drop(replacement);
+        assert!(owner_generation(&key).is_none());
+    }
+
+    #[test]
+    fn cancel_wait_timeout_keeps_ownership_and_allows_retry() {
+        let key = lease_key("shutdown-cancel-retry-id", "127.0.0.1", 0);
+        let mut sess = session_for_shutdown_test_with_key(key.clone());
+        let busy = StartupLeaseGuard::acquire(key.clone()).expect("busy lease");
+        let attempted = sess.cancel_host_with_lease_timeout(Duration::from_millis(20), || {});
+        assert!(
+            !attempted,
+            "busy lease must not report a cancel attempt after bounded wait"
+        );
+        assert!(
+            !sess.cancel_requested,
+            "timed-out wait must leave cancellation unrecorded for retry"
+        );
+        assert!(
+            sess.owner.is_current(),
+            "timed-out wait must not clear the current owner"
+        );
+        assert!(
+            StartupLeaseGuard::acquire_with_timeout(key.clone(), Duration::from_millis(20), || {})
+                .is_err(),
+            "timed-out wait must not disturb the owner's lease"
+        );
+        drop(busy);
+        assert!(
+            sess.cancel_host(),
+            "current owner can retry after the busy lease clears"
+        );
+        assert!(sess.cancel_requested);
+        assert!(!sess.owner.is_current());
     }
 
     #[test]
