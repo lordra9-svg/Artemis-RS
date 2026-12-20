@@ -10,7 +10,7 @@
 //!     so we read to EOF.
 
 use std::io::{Read, Write};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Maximum RTSP response header size (excluding the terminating `\r\n\r\n`).
 /// Matches the HTTP client cap: far above Sunshine's small responses, while
@@ -192,13 +192,29 @@ impl RtspClient {
         self.cseq + 1
     }
 
-    /// Send one request on a fresh connection and read the response.
+    /// Send one request on a fresh connection and read the response within one
+    /// overall deadline (`timeout`) covering connect, write, and all reads.
     pub fn request(
         &mut self,
         method: &str,
         uri: Option<&str>,
         extra_headers: &[(&str, &str)],
         body: &[u8],
+    ) -> crate::Result<RtspResponse> {
+        let deadline = Instant::now() + self.timeout;
+        self.request_until(method, uri, extra_headers, body, deadline)
+    }
+
+    /// Send one request on a fresh connection with connect, request write, and
+    /// response reads all sharing `deadline` instead of separate per-call
+    /// socket timeouts.
+    fn request_until(
+        &mut self,
+        method: &str,
+        uri: Option<&str>,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+        deadline: Instant,
     ) -> crate::Result<RtspResponse> {
         self.cseq += 1;
         let uri = uri.unwrap_or(&self.target).to_string();
@@ -217,10 +233,11 @@ impl RtspClient {
         let mut packet = req.into_bytes();
         packet.extend_from_slice(body);
 
-        let mut stream =
-            crate::discovery::connect_with_timeout(&self.host, self.port, self.timeout)?;
-        stream.set_read_timeout(Some(self.timeout))?;
-        stream.set_write_timeout(Some(self.timeout))?;
+        let stream = crate::discovery::connect_until(&self.host, self.port, deadline)?;
+        let mut stream = DeadlineStream {
+            sock: stream,
+            deadline,
+        };
         stream.write_all(&packet)?;
         read_response(&mut stream)
     }
@@ -299,9 +316,19 @@ impl RtspClient {
     /// will start streaming once the client pings the media ports. Must run after
     /// SETUP (needs the session id) and before PLAY.
     pub fn announce(&mut self, session_id: &str, cfg: &AnnounceConfig) -> crate::Result<()> {
+        let deadline = Instant::now() + self.timeout;
+        self.announce_until(session_id, cfg, deadline)
+    }
+
+    fn announce_until(
+        &mut self,
+        session_id: &str,
+        cfg: &AnnounceConfig,
+        deadline: Instant,
+    ) -> crate::Result<()> {
         const GS: (&str, &str) = ("X-GS-ClientVersion", "14");
         let sdp = self.build_announce_sdp(cfg);
-        let resp = self.request(
+        let resp = self.request_until(
             "ANNOUNCE",
             None,
             &[
@@ -310,6 +337,7 @@ impl RtspClient {
                 GS,
             ],
             sdp.as_bytes(),
+            deadline,
         )?;
         if resp.status != 200 {
             return Err(crate::Error::Protocol(format!(
@@ -327,10 +355,14 @@ impl RtspClient {
     pub fn handshake(&mut self, cfg: &AnnounceConfig) -> crate::Result<RtspSession> {
         const GS: (&str, &str) = ("X-GS-ClientVersion", "14");
         let target = self.target.clone();
+        // One overall deadline spans every request and each request's
+        // connect/write/read, so a host that stalls each reply individually
+        // still cannot multiply the timeout across the seven-request exchange.
+        let deadline = Instant::now() + self.timeout;
 
-        self.request("OPTIONS", None, &[GS], b"")?;
+        self.request_until("OPTIONS", None, &[GS], b"", deadline)?;
 
-        let describe = self.request("DESCRIBE", None, &[GS], b"")?;
+        let describe = self.request_until("DESCRIBE", None, &[GS], b"", deadline)?;
         let sdp = SdpInfo::parse(&describe.body);
 
         let mut ports = StreamSetup::default();
@@ -343,11 +375,12 @@ impl RtspClient {
         // order — requesting audio first mis-binds video to the audio socket.
         for stream in ["video", "audio", "control"] {
             let uri = format!("{target}/streamid={stream}");
-            let resp = self.request(
+            let resp = self.request_until(
                 "SETUP",
                 Some(&uri),
                 &[("Transport", "unicast;X-GS-ClientPort=50000-50001"), GS],
                 b"",
+                deadline,
             )?;
             if resp.status != 200 {
                 return Err(crate::Error::Protocol(format!(
@@ -379,9 +412,15 @@ impl RtspClient {
         }
 
         // ANNOUNCE arms the session (the host won't stream without it).
-        self.announce(&session_id, cfg)?;
+        self.announce_until(&session_id, cfg, deadline)?;
 
-        let play = self.request("PLAY", None, &[("Session", session_id.as_str()), GS], b"")?;
+        let play = self.request_until(
+            "PLAY",
+            None,
+            &[("Session", session_id.as_str()), GS],
+            b"",
+            deadline,
+        )?;
         if play.status != 200 {
             return Err(crate::Error::Protocol(format!(
                 "PLAY: RTSP {}",
@@ -406,6 +445,49 @@ fn parse_server_port(transport: Option<&str>) -> crate::Result<u16> {
         .find_map(|p| p.trim().strip_prefix("server_port="))
         .and_then(|v| v.trim().parse().ok())
         .ok_or_else(|| crate::Error::Protocol(format!("SETUP: no server_port in {t:?}")))
+}
+
+/// Socket wrapper that refreshes the OS read/write timeout with the remaining
+/// request budget before every operation, so connect + request write +
+/// response read share one overall deadline rather than per-call timeouts.
+struct DeadlineStream {
+    sock: std::net::TcpStream,
+    deadline: Instant,
+}
+
+impl DeadlineStream {
+    fn remaining(&self) -> std::io::Result<Duration> {
+        let now = Instant::now();
+        if now >= self.deadline {
+            return Err(std::io::Error::new(
+                std::io::ErrorKind::TimedOut,
+                "RTSP request deadline exceeded",
+            ));
+        }
+        Ok(self.deadline.saturating_duration_since(now))
+    }
+}
+
+impl Read for DeadlineStream {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        let remaining = self.remaining()?;
+        self.sock.set_read_timeout(Some(remaining))?;
+        self.sock.read(buf)
+    }
+}
+
+impl Write for DeadlineStream {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        let remaining = self.remaining()?;
+        self.sock.set_write_timeout(Some(remaining))?;
+        self.sock.write(buf)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        let remaining = self.remaining()?;
+        self.sock.set_write_timeout(Some(remaining))?;
+        self.sock.flush()
+    }
 }
 
 fn read_response<R: Read>(stream: &mut R) -> crate::Result<RtspResponse> {
@@ -563,6 +645,68 @@ mod tests {
         );
         let mut body = std::io::Cursor::new(declared_too_big.into_bytes());
         assert!(read_response(&mut body).is_err());
+    }
+
+    #[test]
+    fn request_with_expired_deadline_maps_to_timed_out_io() {
+        let mut c = RtspClient::new("rtsp://127.0.0.1:1", Duration::ZERO).unwrap();
+        let err = c.request("OPTIONS", None, &[], b"").unwrap_err();
+        match err {
+            crate::Error::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::TimedOut),
+            other => panic!("expected timed-out io error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn handshake_bounds_all_requests_with_one_deadline() {
+        use std::net::TcpListener;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind loopback");
+        listener
+            .set_nonblocking(true)
+            .expect("nonblocking listener");
+        let addr = listener.local_addr().expect("local addr");
+        let stop = Arc::new(AtomicBool::new(false));
+        let server_stop = stop.clone();
+        let server = std::thread::spawn(move || {
+            let reply = b"RTSP/1.0 200 OK\r\nTransport: server_port=48000\r\nSession: test\r\nContent-Length: 0\r\n\r\n";
+            while !server_stop.load(Ordering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut sock, _)) => {
+                        let mut request = [0u8; 512];
+                        let _ = sock.set_read_timeout(Some(Duration::from_millis(500)));
+                        let _ = sock.read(&mut request);
+                        // Each reply is within the per-request timeout, but all
+                        // seven combined exceed the shared handshake deadline.
+                        std::thread::sleep(Duration::from_millis(60));
+                        let _ = sock.write_all(reply);
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        std::thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        let mut client = RtspClient::new(&format!("rtsp://{addr}"), Duration::from_millis(250))
+            .expect("rtsp client");
+        let started = Instant::now();
+        let result = client.handshake(&AnnounceConfig::default());
+        let elapsed = started.elapsed();
+        stop.store(true, Ordering::Relaxed);
+        server.join().expect("server thread");
+
+        assert!(
+            result.is_err(),
+            "shared handshake deadline must stop a slow trickle of valid replies"
+        );
+        assert!(
+            elapsed < Duration::from_secs(2),
+            "handshake must finish near the shared deadline, took {elapsed:?}"
+        );
     }
 
     #[test]

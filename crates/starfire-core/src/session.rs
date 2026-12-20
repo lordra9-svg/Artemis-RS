@@ -125,6 +125,12 @@ const CANCEL_LEASE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from
 /// discovery resolver limiter so a stalled OS resolver cannot hold the startup
 /// lease indefinitely.
 const STARTUP_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
+/// Overall budget for the entire RTSP handshake (OPTIONS..PLAY) while the
+/// startup lease is held. All seven requests share this one deadline in
+/// `RtspClient::handshake`, so individually slow-but-valid replies cannot
+/// multiply the timeout and hold the lease past the same-key waiter's
+/// `STARTUP_LEASE_WAIT_TIMEOUT`.
+const STARTUP_RTSP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Bounded session-event queue capacity: enough for a keyframe-sized burst
 /// while the consumer is briefly busy, without unbounded growth if it stalls.
 const EVENT_QUEUE_CAPACITY: usize = 4096;
@@ -1236,7 +1242,6 @@ impl StreamSession {
         use crate::rtsp::RtspClient;
         use std::sync::atomic::{AtomicBool, AtomicU32};
         use std::sync::{mpsc, Arc, Mutex};
-        use std::time::Duration;
 
         let mut claim = SessionClaim::acquire(events.shared.clone())?;
         // Hold the per-cancellation-target startup lease across stale cancel,
@@ -1287,7 +1292,7 @@ impl StreamSession {
             .and_then(|p| p.trim_end_matches('/').parse::<u16>().ok())
             .unwrap_or(48010);
         let rtsp_url = format!("rtsp://{host}:{rtsp_port}");
-        let mut rtsp = RtspClient::new(&rtsp_url, Duration::from_secs(10))?;
+        let mut rtsp = RtspClient::new(&rtsp_url, STARTUP_RTSP_TIMEOUT)?;
 
         // Bind the media ports we advertise in RTSP SETUP (X-GS-ClientPort=
         // 50000-50001) so the host streams to where we listen, whether it uses the
