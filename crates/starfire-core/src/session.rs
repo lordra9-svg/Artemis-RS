@@ -237,11 +237,15 @@ impl EventShared {
 /// cleanup path; see `STARTUP_RTSP_TIMEOUT` and docs/protocol/05-rtsp.md for
 /// that bounded-rollback tradeoff.
 ///
-/// Cleanup is also gated by the same incumbent-owner policy as startup stale
-/// cancellation: if an owner existed before this start waited for the lease or
-/// a prior start registered one while it queued, this start is not allowed to
-/// act on the target and rollback skips `/cancel` instead of stopping the
-/// incumbent's live session.
+/// Pre-launch/unconfirmed cleanup is also gated by the same incumbent-owner
+/// policy as startup stale cancellation: if an owner existed before this start
+/// waited for the lease or a prior start registered one while it queued, this
+/// start is not allowed to act on the target and an unconfirmed launch error
+/// skips `/cancel` instead of stopping the incumbent's live session. A confirmed
+/// launch (`launch_attempt` returned `Ok`) that later fails during attachment,
+/// RTSP, or startup always rolls back: the host accepted a fresh launch, so the
+/// old local owner may be stale and leaving the accepted session running would
+/// orphan it.
 ///
 /// The protocol's `/cancel` identifies only `uniqueid` (and the destination
 /// host/HTTPS port), with no attempt or session token, so this cleanup cancel
@@ -254,6 +258,7 @@ struct StartupCancel<'a> {
     client: &'a crate::launch::PairedClient,
     key: &'a StartupLeaseKey,
     owner_before_wait: Option<u64>,
+    launch_confirmed: bool,
     armed: bool,
 }
 
@@ -267,6 +272,7 @@ impl<'a> StartupCancel<'a> {
             client,
             key,
             owner_before_wait,
+            launch_confirmed: false,
             armed: true,
         }
     }
@@ -275,8 +281,14 @@ impl<'a> StartupCancel<'a> {
         self.armed = false;
     }
 
+    fn confirm_launch(&mut self) {
+        self.launch_confirmed = true;
+    }
+
     fn should_cancel(&self) -> bool {
-        self.armed && startup_may_clear_stale_session(self.key, self.owner_before_wait)
+        self.armed
+            && (self.launch_confirmed
+                || startup_may_clear_stale_session(self.key, self.owner_before_wait))
     }
 }
 
@@ -1403,7 +1415,13 @@ impl StreamSession {
         // launch/start error wins (with stale-cancel context when needed).
         let mut startup_cancel = StartupCancel::new(&client, &cancel_key, owner_before_wait);
         let session = match client.launch_attempt(app_id, launch) {
-            Ok(session) => session,
+            Ok(session) => {
+                // A confirmed launch may have created/replaced the host session
+                // even while a stale local incumbent owner is still registered;
+                // attachment failures must be allowed to roll it back.
+                startup_cancel.confirm_launch();
+                session
+            }
             Err(failure) => {
                 let rejected = matches!(&failure, LaunchFailure::Rejected(_));
                 let err = with_stale_cancel_context(failure.into_error(), &stale_cancel);
@@ -2761,7 +2779,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_cancel_skips_rollback_for_incumbent_owner() {
+    fn startup_cancel_gates_unconfirmed_but_allows_confirmed_launch_rollback() {
         let key = lease_key("startup-cancel-incumbent-owner-id", "127.0.0.1", 0);
         let identity =
             crate::pairing::ClientIdentity::generate("starfire-startup-cancel-test").unwrap();
@@ -2773,21 +2791,43 @@ mod tests {
         let guard = StartupCancel::new(&client, &key, None);
         assert!(
             !guard.should_cancel(),
-            "failed-start rollback must skip when an incumbent owner is live"
+            "unconfirmed failed-start rollback must skip when an incumbent owner is live"
         );
         drop(guard);
         assert!(
             incumbent.is_current(),
             "dropping a gated rollback guard must not disturb the incumbent owner"
         );
+
+        let mut confirmed_incumbent = StartupCancel::new(&client, &key, None);
+        confirmed_incumbent.confirm_launch();
+        assert!(
+            confirmed_incumbent.should_cancel(),
+            "confirmed launch rollback must run even with a local incumbent owner"
+        );
+        confirmed_incumbent.disarm();
+        drop(confirmed_incumbent);
+        assert!(
+            incumbent.is_current(),
+            "disarmed confirmed rollback must not disturb the incumbent owner"
+        );
         drop(incumbent);
 
         let guard_owner_changed = StartupCancel::new(&client, &key, Some(1));
         assert!(
             !guard_owner_changed.should_cancel(),
-            "rollback must skip when an owner existed before or during the wait"
+            "unconfirmed rollback must skip when an owner existed before or during the wait"
         );
         drop(guard_owner_changed);
+
+        let mut confirmed_owner_changed = StartupCancel::new(&client, &key, Some(1));
+        confirmed_owner_changed.confirm_launch();
+        assert!(
+            confirmed_owner_changed.should_cancel(),
+            "confirmed launch rollback is not gated by the incumbent policy"
+        );
+        confirmed_owner_changed.disarm();
+        drop(confirmed_owner_changed);
 
         let mut fresh = StartupCancel::new(&client, &key, None);
         assert!(

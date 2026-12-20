@@ -177,11 +177,15 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   lose the live owner's cancel; eliminating this race requires a host
   session/attempt token.
 - **Managed startup rollback owner guard:** a start that queued behind an
-  incumbent owner (or saw an owner registered during its wait) is not allowed
-  to act on the target, so both its initial stale-session `/cancel` and its
-  armed failed-start/RTSP rollback `/cancel` are skipped to protect the
-  incumbent's live session. A fresh start with no incumbent owner keeps the
-  single cleanup rollback behavior.
+  incumbent owner (or saw an owner registered during its wait) skips its initial
+  stale-session `/cancel`, and its armed rollback `/cancel` is skipped for
+  pre-launch/unconfirmed launch failures to protect the incumbent's live
+  session. A confirmed launch (`launch_attempt` returned `Ok`) that fails during
+  attachment/RTSP/startup always performs rollback `/cancel` even if a local
+  incumbent owner remains registered: the host accepted a fresh launch, the old
+  local owner may be stale, and leaving the new host session running would
+  orphan it. A fresh start with no incumbent owner keeps the single cleanup
+  rollback behavior.
 - **Teardown-cancel resolver isolation:** teardown `/cancel` hostname
   resolution uses a separate bounded resolver admission pool from probes,
   startup, and unrelated targets, so stuck shared lookups cannot consume every
