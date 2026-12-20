@@ -64,13 +64,35 @@ pub struct Session {
     pub rikey_id: i32,
 }
 
-/// Why a `/launch` attempt failed, so startup can decide whether a cleanup
-/// `/cancel` is safe. The protocol identifies `/cancel` only by `uniqueid`, so
-/// cleanup must not run when the host definitively refused the launch (it could
-/// cancel another caller's session). Unconfirmed outcomes keep the cleanup guard
-/// armed because the host may have committed despite the error.
+/// Why a `/launch` attempt failed, and whether the host may have committed a
+/// session. The protocol identifies `/cancel` only by `uniqueid`, so cleanup
+/// must not run when the host definitively refused the launch (it could cancel
+/// another caller's session), while unconfirmed outcomes leave the cleanup
+/// guard armed because the host may have committed despite the error.
+///
+/// Returned by [`PairedClient::launch_attempt`] for direct callers managing the
+/// host lifecycle themselves; [`PairedClient::launch`] keeps the original
+/// error-only behavior. Managed `StreamSession` starts use the same outcome to
+/// decide whether startup cleanup is safe.
+///
+/// Direct-caller recovery guidance:
+/// * [`Rejected`](Self::Rejected) is a definitive non-commit (explicit host
+///   refusal, 4xx response, or failure before the request was sent), so no
+///   cleanup cancel is needed and the failure can be handled as a rejected
+///   start.
+/// * [`Unconfirmed`](Self::Unconfirmed) means the host may have committed a
+///   session even though no usable session was returned (for example a timeout
+///   after the request was written, including the cumulative deadline cutting
+///   off an otherwise valid response, a malformed/partial response, a 5xx, or a
+///   200 response missing `sessionUrl0`). The error is not proof that
+///   relaunching is safe: inspect host state (`/serverinfo` current game /
+///   `/resume`) and clean up the session before retrying. A cleanup `/cancel`
+///   identifies only this paired `uniqueid`, not the failed attempt, so it can
+///   stop a successor session for the same paired identity; serialize
+///   same-target attempts and clean up deliberately rather than blindly
+///   relaunching.
 #[derive(Debug)]
-pub(crate) enum LaunchFailure {
+pub enum LaunchFailure {
     /// The host explicitly rejected the launch (non-200 protocol
     /// `status_code`, or an HTTP 4xx response), or the request was never sent
     /// (connect/TLS/handshake failure before the request write): this attempt
@@ -86,7 +108,25 @@ pub(crate) enum LaunchFailure {
 }
 
 impl LaunchFailure {
-    pub(crate) fn into_error(self) -> crate::Error {
+    /// Whether this outcome definitively did not commit a host session.
+    pub fn is_rejected(&self) -> bool {
+        matches!(self, Self::Rejected(_))
+    }
+
+    /// Whether the host may have committed a session despite this failure.
+    pub fn is_unconfirmed(&self) -> bool {
+        matches!(self, Self::Unconfirmed(_))
+    }
+
+    /// Borrow the underlying error.
+    pub fn error(&self) -> &crate::Error {
+        match self {
+            Self::Rejected(e) | Self::Unconfirmed(e) => e,
+        }
+    }
+
+    /// Consume this outcome and return the underlying error.
+    pub fn into_error(self) -> crate::Error {
         match self {
             Self::Rejected(e) | Self::Unconfirmed(e) => e,
         }
@@ -164,10 +204,16 @@ impl PairedClient {
             .map_err(LaunchFailure::into_error)
     }
 
-    /// Like [`launch`](Self::launch), but preserves whether the failure was a
-    /// definitive non-commit rejection or an unconfirmed outcome so startup
-    /// cleanup only cancels when the host may have committed a session.
-    pub(crate) fn launch_attempt(
+    /// Like [`launch`](Self::launch), but returns a [`LaunchFailure`] that
+    /// preserves whether the failure was a definitive non-commit rejection or
+    /// an unconfirmed outcome so direct callers can distinguish a safe
+    /// non-commit from a host that may have committed a session.
+    ///
+    /// Direct callers using this method do not get the managed `StreamSession`
+    /// cleanup guard: follow the recovery guidance on [`LaunchFailure`] (in
+    /// particular, an [`Unconfirmed`](LaunchFailure::Unconfirmed) error is not
+    /// proof that relaunching is safe).
+    pub fn launch_attempt(
         &self,
         app_id: &str,
         config: &LaunchConfig,
@@ -206,7 +252,28 @@ impl PairedClient {
     /// gone away must not hold the caller. An error means cancellation was not
     /// confirmed (the host may still have the session).
     pub fn cancel_with_timeout(&self, timeout: Duration) -> crate::Result<()> {
-        self.get_within(&format!("/cancel?uniqueid={}", self.uniqueid), timeout)?;
+        self.cancel_with_timeout_phase(timeout)
+            .map_err(RequestFailure::into_error)
+    }
+
+    /// Phase-aware teardown `/cancel`: like [`cancel_with_timeout`](Self::cancel_with_timeout),
+    /// but preserves whether the request was (or may have been) written so
+    /// teardown retry decisions do not treat a definite pre-write non-send as
+    /// an attempted cancellation. Non-200 responses are post-write and stay
+    /// marked as written.
+    pub(crate) fn cancel_with_timeout_phase(
+        &self,
+        timeout: Duration,
+    ) -> std::result::Result<(), RequestFailure> {
+        let path = format!("/cancel?uniqueid={}", self.uniqueid);
+        let resp = self
+            .https
+            .get_with_phase(&self.host, self.https_port, &path, timeout)?;
+        if resp.status != 200 {
+            return Err(RequestFailure::possibly_sent(crate::Error::Protocol(
+                format!("{path}: HTTP {}", resp.status),
+            )));
+        }
         Ok(())
     }
 }
@@ -415,6 +482,32 @@ mod tests {
             Err(LaunchFailure::Rejected(_)) => {}
             other => panic!("expected a definitive launch rejection, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cancel_phase_marks_pre_write_failure_not_sent() {
+        let id = crate::pairing::ClientIdentity::generate("starfire-cancel-test").unwrap();
+        let https = HttpsClient::new(&id.cert_pem, &id.key_pem, None).unwrap();
+        let client = PairedClient::new(https, "127.0.0.1", 0, "cancel-phase-test");
+        let failure = client
+            .cancel_with_timeout_phase(Duration::from_secs(1))
+            .expect_err("port 0 cannot complete a request");
+        assert!(!failure.was_request_written());
+    }
+
+    #[test]
+    fn launch_failure_exposes_classification_and_underlying_error() {
+        let rejected = LaunchFailure::Rejected(crate::Error::Protocol("refused".into()));
+        assert!(rejected.is_rejected());
+        assert!(!rejected.is_unconfirmed());
+        assert!(rejected.error().to_string().contains("refused"));
+        assert!(rejected.into_error().to_string().contains("refused"));
+
+        let unconfirmed = LaunchFailure::Unconfirmed(crate::Error::Protocol("timed out".into()));
+        assert!(unconfirmed.is_unconfirmed());
+        assert!(!unconfirmed.is_rejected());
+        assert!(unconfirmed.error().to_string().contains("timed out"));
+        assert!(unconfirmed.into_error().to_string().contains("timed out"));
     }
 
     #[test]

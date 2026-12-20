@@ -132,6 +132,30 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   deadline is kept deliberately; the paired-client request timeout is fixed at
   15 s with no public override, and startup cleanup still resolves an ambiguous
   post-write outcome.
+- **Direct-caller launch outcome recovery:** `PairedClient::launch` keeps plain
+  error behavior, but direct callers that manage the host lifecycle themselves
+  should use `PairedClient::launch_attempt` and inspect `LaunchFailure`.
+  `Rejected` definitively did not commit a host session (explicit host refusal,
+  HTTP 4xx, or a pre-write connect/TLS/handshake failure), so no cleanup cancel
+  is needed. `Unconfirmed` may have committed a session (post-write
+  transport/TLS/timeout, including the cumulative deadline cutting off an
+  otherwise valid response, malformed/partial response, 5xx/other status, or a
+  200 response missing `sessionUrl0`). An `Unconfirmed` error is not proof
+  that relaunching is safe: inspect host state (`/serverinfo` current game /
+  `/resume`) and clean up the session before retrying. Because `/cancel`
+  identifies only `uniqueid`, cleanup can stop a successor session for the same
+  paired identity; serialize same-target attempts. Managed `StreamSession`
+  start uses the same classification for startup cleanup (guard armed across
+  launch, disarmed only on `Rejected` or success).
+- **Teardown cancel retry after pre-write non-send:** `StreamSession` teardown
+  uses a phase-aware `/cancel`. A definite pre-write non-send
+  (connect/TLS/handshake failure before the request write) is not recorded as
+  an attempted cancellation and leaves ownership current, so a later
+  `shutdown`/`Drop` can retry; any post-write or ambiguous failure is recorded
+  and releases ownership so repeated teardown does not send duplicate cancels.
+  `RequestFailure` marks request-write failures as possibly sent, so only
+  failures before the write are retryable; a final `Drop` that hits a pre-write
+  failure has no later retry.
 - **RTSP shared-budget rollback cliff:** after a confirmed `/launch`, startup
   cleanup also runs when the RTSP handshake fails. The handshake uses one shared
   10 s deadline across all seven requests (see

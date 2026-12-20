@@ -296,6 +296,17 @@ fn with_stale_cancel_context(
     }
 }
 
+/// Send a teardown `/cancel` and report whether the request was (or may have
+/// been) written. `RequestFailure` marks anything at or after the request write
+/// as possibly sent; only a connect/TLS/handshake failure before the write is a
+/// definite non-send that teardown can leave retryable.
+fn cancel_request_attempted(client: &crate::launch::PairedClient) -> bool {
+    match client.cancel_with_timeout_phase(CANCEL_TIMEOUT) {
+        Ok(()) => true,
+        Err(failure) => failure.was_request_written(),
+    }
+}
+
 /// Normalize a host for the `/cancel` destination key: IP literals compare
 /// by address (so alternate IPv6 spellings map together), and DNS names are
 /// case-insensitive with an optional trailing root dot.
@@ -1508,13 +1519,17 @@ impl StreamSession {
     /// Request host-session cancellation (best effort, bounded by one overall
     /// deadline). Stops workers and captures final stats first if a caller has
     /// not already done so, preserving the pre-cancel stats boundary.
-    /// Idempotent; errors/timeouts do not confirm that the host stopped its
-    /// session. Returns true only when this call was the current ownership
-    /// generation for the cancellation target and attempted `/cancel`; a stale
-    /// handle superseded by a replacement skips both cancellation and ownership
-    /// removal without blocking on or touching the startup lease. Kept private
-    /// so cancellation stays ordered with teardown (see
-    /// [`Self::shutdown_with`]).
+    /// Errors/timeouts do not confirm that the host stopped its session.
+    /// Returns true only when this call was the current ownership generation
+    /// for the cancellation target and a `/cancel` request was (or may have
+    /// been) sent: post-write/ambiguous failures still record the attempt and
+    /// release ownership to avoid duplicate cancels. A definite pre-write
+    /// non-send (connect/TLS/handshake failure before the request write) is not
+    /// recorded, leaves ownership current, and returns false so a later
+    /// shutdown/Drop can retry. A stale handle superseded by a replacement
+    /// skips both cancellation and ownership removal without blocking on or
+    /// touching the startup lease. Kept private so cancellation stays ordered
+    /// with teardown (see [`Self::shutdown_with`]).
     fn cancel_host(&mut self) -> bool {
         self.cancel_host_with_lease_timeout(CANCEL_LEASE_WAIT_TIMEOUT, || {})
     }
@@ -1523,6 +1538,18 @@ impl StreamSession {
         &mut self,
         lease_timeout: std::time::Duration,
         on_wait: impl FnMut(),
+    ) -> bool {
+        self.cancel_host_with_attempt(lease_timeout, on_wait, cancel_request_attempted)
+    }
+
+    /// Core teardown-cancel state machine. `attempt` reports whether a `/cancel`
+    /// request was (or may have been) written; a definite pre-write non-send
+    /// stays unrecorded so a later shutdown/Drop can retry.
+    fn cancel_host_with_attempt(
+        &mut self,
+        lease_timeout: std::time::Duration,
+        on_wait: impl FnMut(),
+        attempt: impl FnOnce(&crate::launch::PairedClient) -> bool,
     ) -> bool {
         let _ = self.stop_workers();
         if self.cancel_requested {
@@ -1547,15 +1574,21 @@ impl StreamSession {
         else {
             return false;
         };
-        if !self.owner.release_if_current() {
+        if !self.owner.is_current() {
             self.cancel_requested = true;
             return false;
         }
-        self.cancel_requested = true;
         // Bounded overall deadline; best effort cancellation, host state is not
         // confirmed here. The startup lease stays held across the request so a
         // replacement cannot register while this owner's cancel is in flight.
-        let _ = self.client.cancel_with_timeout(CANCEL_TIMEOUT);
+        let attempted = attempt(&self.client);
+        if !attempted {
+            // Definite pre-write non-send: leave ownership and
+            // `cancel_requested` untouched so a later shutdown/Drop can retry.
+            return false;
+        }
+        let _ = self.owner.release_if_current();
+        self.cancel_requested = true;
         true
     }
 
@@ -1575,7 +1608,9 @@ impl StreamSession {
     /// target, that session registers as the latest owner and this older
     /// handle skips `/cancel`; repeated shutdown and `Drop` also leave the new
     /// owner untouched. The callback runs only on the call that performs
-    /// teardown.
+    /// teardown. A definite pre-write non-send during cancellation is not
+    /// recorded, so a later shutdown or `Drop` can retry `/cancel`; a sent or
+    /// ambiguous attempt is recorded and skipped on repeats.
     pub fn shutdown_with(
         &mut self,
         on_workers_stopped: impl FnOnce(ShutdownNetStats),
@@ -2640,10 +2675,10 @@ mod tests {
             "repeated shutdown returns the cached pre-cancel sample"
         );
         assert!(first.captured_at <= after_first);
-        assert!(sess.workers_stopped && sess.cancel_requested);
+        assert!(sess.workers_stopped && !sess.cancel_requested);
         assert!(
-            !sess.owner.is_current(),
-            "a current owner that sends cancel releases its ownership"
+            sess.owner.is_current(),
+            "a definite pre-write non-send on port 0 leaves ownership for a later retry"
         );
     }
 
@@ -2680,7 +2715,11 @@ mod tests {
         let stats = sess.shutdown_with(|_| rerun += 1);
         assert_eq!(stats.net.video_packets, 7);
         assert_eq!(rerun, 0, "callback does not rerun after teardown");
-        assert!(sess.cancel_requested);
+        assert!(
+            !sess.cancel_requested,
+            "port-0 pre-write failure leaves cancel unrecorded for a later shutdown/Drop"
+        );
+        assert!(sess.owner.is_current());
     }
 
     #[test]
@@ -2689,7 +2728,7 @@ mod tests {
         let key = sess.owner.key.clone();
         assert!(sess.owner.is_current());
         assert!(
-            sess.cancel_host(),
+            sess.cancel_host_with_attempt(CANCEL_LEASE_WAIT_TIMEOUT, || {}, |_| true),
             "current owner must attempt host cancellation"
         );
         assert!(sess.cancel_requested);
@@ -2699,8 +2738,64 @@ mod tests {
         );
         assert!(owner_generation(&key).is_none());
         assert!(
-            !sess.cancel_host(),
+            !sess.cancel_host_with_attempt(
+                CANCEL_LEASE_WAIT_TIMEOUT,
+                || {},
+                |_| panic!("repeated shutdown must skip cancellation")
+            ),
             "repeated shutdown must skip cancellation"
+        );
+    }
+
+    #[test]
+    fn pre_write_cancel_non_send_keeps_ownership_and_retries() {
+        let key = lease_key("shutdown-cancel-nonsend-retry-id", "127.0.0.1", 0);
+        let mut sess = session_for_shutdown_test_with_key(key.clone());
+        assert!(
+            !sess.cancel_host_with_attempt(CANCEL_LEASE_WAIT_TIMEOUT, || {}, |_| false),
+            "definite pre-write non-send must not report an attempted cancel"
+        );
+        assert!(
+            !sess.cancel_requested,
+            "definite pre-write non-send must stay unrecorded for retry"
+        );
+        assert!(
+            sess.owner.is_current(),
+            "definite pre-write non-send must keep ownership current"
+        );
+        assert!(owner_generation(&key).is_some());
+
+        assert!(
+            sess.cancel_host_with_attempt(CANCEL_LEASE_WAIT_TIMEOUT, || {}, |_| true),
+            "a later retry must still be able to attempt /cancel"
+        );
+        assert!(sess.cancel_requested);
+        assert!(!sess.owner.is_current());
+        assert!(owner_generation(&key).is_none());
+        assert!(
+            !sess.cancel_host_with_attempt(
+                CANCEL_LEASE_WAIT_TIMEOUT,
+                || {},
+                |_| panic!("post-attempt teardown must not send duplicate cancel")
+            ),
+            "recorded attempt must make later shutdown skip cancellation"
+        );
+    }
+
+    #[test]
+    fn uncertain_cancel_failure_marks_attempted_and_releases_ownership() {
+        let key = lease_key("shutdown-cancel-uncertain-id", "127.0.0.1", 0);
+        let mut sess = session_for_shutdown_test_with_key(key.clone());
+        assert!(
+            sess.cancel_host_with_attempt(CANCEL_LEASE_WAIT_TIMEOUT, || {}, |_| true),
+            "post-write/uncertain failure counts as an attempted cancel"
+        );
+        assert!(sess.cancel_requested);
+        assert!(!sess.owner.is_current());
+        assert!(owner_generation(&key).is_none());
+        assert!(
+            !sess.cancel_host(),
+            "recorded attempt skips duplicate cancel"
         );
     }
 
@@ -2796,11 +2891,15 @@ mod tests {
             drop(transient);
         });
         let mut signal = Some(release_tx);
-        let attempted = sess.cancel_host_with_lease_timeout(Duration::from_secs(2), || {
-            if let Some(tx) = signal.take() {
-                let _ = tx.send(());
-            }
-        });
+        let attempted = sess.cancel_host_with_attempt(
+            Duration::from_secs(2),
+            || {
+                if let Some(tx) = signal.take() {
+                    let _ = tx.send(());
+                }
+            },
+            |_| true,
+        );
         assert!(
             attempted,
             "current owner must cancel after a transient lease is released"
@@ -2906,7 +3005,7 @@ mod tests {
         );
         drop(busy);
         assert!(
-            sess.cancel_host(),
+            sess.cancel_host_with_attempt(CANCEL_LEASE_WAIT_TIMEOUT, || {}, |_| true),
             "current owner can retry after the busy lease clears"
         );
         assert!(sess.cancel_requested);
