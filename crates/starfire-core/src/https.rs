@@ -16,7 +16,7 @@ use rustls::crypto::CryptoProvider;
 use rustls::pki_types::{CertificateDer, PrivateKeyDer, ServerName, UnixTime};
 use rustls::{ClientConfig, ClientConnection, DigitallySignedStruct, SignatureScheme, StreamOwned};
 
-use crate::discovery::{read_http_response, HttpResponse};
+use crate::discovery::{read_http_response, HttpResponse, ResolverAdmission};
 
 /// An mTLS HTTPS client bound to one client identity + (optionally) one pinned
 /// host certificate.
@@ -120,13 +120,16 @@ impl HttpsClient {
         path: &str,
         timeout: Duration,
     ) -> crate::Result<HttpResponse> {
-        self.get_with_phase(host, port, path, timeout)
+        self.get_with_phase(host, port, path, timeout, ResolverAdmission::Shared)
             .map_err(RequestFailure::into_error)
     }
 
     /// Like [`get`](Self::get), but preserves whether the failure happened
     /// before or after the request write began so callers can tell a definite
     /// non-send (connect/TLS/handshake failure) from an ambiguous outcome.
+    /// `resolver` selects the bounded resolver admission pool; teardown
+    /// `/cancel` passes `ResolverAdmission::TeardownCancel` so unrelated shared
+    /// lookups cannot starve it.
     ///
     /// Tradeoff / residual: every phase shares this one deadline, and only a
     /// small slice is reserved from connect/TLS for the request write. If
@@ -147,6 +150,7 @@ impl HttpsClient {
         port: u16,
         path: &str,
         timeout: Duration,
+        resolver: ResolverAdmission,
     ) -> std::result::Result<HttpResponse, RequestFailure> {
         let server_name = ServerName::try_from(host.to_string()).map_err(|e| {
             RequestFailure::not_sent(crate::Error::Protocol(format!(
@@ -160,8 +164,13 @@ impl HttpsClient {
         let handshake_deadline = deadline
             .checked_sub(request_write_reserve(timeout))
             .unwrap_or(deadline);
-        let sock = crate::discovery::connect_until(host, port, handshake_deadline)
-            .map_err(RequestFailure::not_sent)?;
+        let sock = crate::discovery::connect_until_with_admission(
+            host,
+            port,
+            handshake_deadline,
+            resolver,
+        )
+        .map_err(RequestFailure::not_sent)?;
         let sock = DeadlineStream {
             sock,
             deadline: handshake_deadline,
@@ -462,6 +471,7 @@ mod tests {
                 47984,
                 "/serverinfo",
                 Duration::from_secs(1),
+                ResolverAdmission::Shared,
             )
             .expect_err("invalid server name fails before connecting");
         assert!(!failure.was_request_written());

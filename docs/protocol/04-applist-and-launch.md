@@ -147,22 +147,34 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   paired identity; serialize same-target attempts. Managed `StreamSession`
   start uses the same classification for startup cleanup (guard armed across
   launch, disarmed only on `Rejected` or success).
-- **Teardown cancel single attempt and non-send reporting:** `StreamSession`
-  teardown uses a phase-aware `/cancel` and makes at most one cancel attempt per
-  session across later `shutdown`/`Drop` calls. A definite pre-write non-send
-  (connect/TLS/handshake failure before the request write) is **not** retried:
-  local owner generations only see same-process replacements, so a deferred
-  retry could cancel a successor session started by another authorized caller
-  for the same pairing. Instead teardown records the final decision, releases
-  ownership so it cannot disturb a later local replacement, and reports the
-  outcome as `ShutdownCancelStatus::NotSent` in the returned/cached
-  `ShutdownNetStats` (and `ClientStats::host_cancel_status`). Any post-write or
-  ambiguous failure reports `Attempted` and also releases ownership; repeated
-  teardown reports `NotAttempted` without sending a duplicate cancel. The
+- **Teardown cancel single attempt, abandonment, and non-send reporting:**
+  `StreamSession` teardown uses a phase-aware `/cancel` and makes at most one
+  cancel attempt per session across later `shutdown`/`Drop` calls. A definite
+  pre-write non-send (connect/TLS/handshake failure before the request write) is
+  **not** retried: local owner generations only see same-process replacements,
+  so a deferred retry could cancel a successor session started by another
+  authorized caller for the same pairing. Instead teardown records the final
+  decision, releases ownership so it cannot disturb a later local replacement,
+  and reports the outcome as `ShutdownCancelStatus::NotSent` in the
+  returned/cached `ShutdownNetStats`. Any post-write or ambiguous failure
+  reports `Attempted` and also releases ownership. Repeated teardown preserves
+  the recorded `Attempted`/`NotSent` status and sends no duplicate cancel; the
   pre-cancel `shutdown_with` callback sample always reports `NotAttempted`
   because cancellation runs after the callback. A bounded startup-lease wait
-  timeout performs no cancel attempt, leaves ownership current, and still
-  allows a later first attempt (at most one attempt total).
+  timeout records final `NotAttempted` abandonment, releases ownership if
+  current, and never retries on later `shutdown`/`Drop`; this trades a
+  possibly orphaned host session under contended-lease contention for never
+  risking a deferred uniqueid-only cancel against an outside caller's
+  replacement. The client publishes `ClientStats::host_cancel_status` only
+  after fully dropping the session, so the final teardown decision is complete
+  before it is visible (final counters are still published before cancellation).
+- **Teardown-cancel resolver isolation:** teardown `/cancel` hostname
+  resolution uses a separate bounded resolver admission pool from probes,
+  startup, and unrelated targets, so stuck shared lookups cannot consume every
+  admission slot and starve a healthy teardown cancel. The teardown pool is
+  itself bounded (with the shared pool, total detached resolver workers remain
+  capped); direct IP literals still bypass resolution and admission entirely,
+  and the request's overall deadline and request-write reserve are unchanged.
 - **RTSP shared-budget rollback cliff:** after a confirmed `/launch`, startup
   cleanup also runs when the RTSP handshake fails. The handshake uses one shared
   10 s deadline across all seven requests (see

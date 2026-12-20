@@ -127,8 +127,10 @@ const CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// does not disturb the current owner's lease.
 const STARTUP_LEASE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(65);
 /// Maximum time teardown cancellation waits for a transient same-target
-/// lifecycle lease before giving up without recording cancellation, so a later
-/// shutdown/Drop can retry instead of losing the host cancel permanently.
+/// lifecycle lease. On timeout teardown abandons cancellation permanently
+/// (final status `NotAttempted`, ownership released, no later retry): a
+/// deferred first attempt could otherwise cancel a successor session started
+/// by another caller for the same pairing after the lease clears.
 const CANCEL_LEASE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Retry window for the ENet control connect in `control_loop` while the
 /// startup lease is held. A final attempt started before the window expires can
@@ -862,25 +864,27 @@ impl NetStatsHandle {
 /// retry a deferred teardown cancel across later `shutdown`/`Drop`: local
 /// owner generations only see same-process replacements, and a retry could
 /// cancel a successor session started by another caller for the same pairing.
-/// A definite pre-write non-send is reported as `NotSent` instead of being
-/// recorded as an attempted cancellation.
+/// A definite pre-write non-send is reported as `NotSent`; a lease-wait
+/// timeout abandons teardown cancellation with final status `NotAttempted`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum ShutdownCancelStatus {
-    /// No `/cancel` was sent by teardown (yet): the pre-cancel callback
-    /// sample, a repeated shutdown, a stale handle superseded by a replacement
-    /// owner, or a startup-lease wait that timed out without attempting cancel.
-    /// A later shutdown/`Drop` may still make the first attempt only after the
-    /// startup-lease wait timed out.
+    /// No `/cancel` was sent by teardown: the pre-cancel callback sample, a
+    /// stale handle superseded by a replacement owner, a repeated shutdown
+    /// after an earlier `NotAttempted` decision, or a teardown lease-wait
+    /// timeout that abandoned cancellation. For a completed teardown decision
+    /// this is final and later shutdown/`Drop` does not retry.
     #[default]
     NotAttempted,
     /// A `/cancel` request was written or may have been written. Errors and
     /// timeouts after the request write still report `Attempted`; the host
-    /// stopping its session is not confirmed.
+    /// stopping its session is not confirmed. Repeated shutdown preserves
+    /// this recorded status.
     Attempted,
     /// The `/cancel` connection failed definitively before writing the request
     /// (connect/TLS/handshake failure), so this teardown did not touch the
     /// host session. No automatic retry is made because a later retry could
-    /// cancel a successor session for the same pairing.
+    /// cancel a successor session for the same pairing. Repeated shutdown
+    /// preserves this recorded status.
     NotSent,
 }
 
@@ -895,7 +899,8 @@ pub struct ShutdownNetStats {
     /// Outcome of the teardown `/cancel`. The sample passed to the
     /// `on_workers_stopped` callback is captured before cancellation, so its
     /// value is `ShutdownCancelStatus::NotAttempted`; the returned and cached
-    /// samples carry the final teardown decision.
+    /// samples carry the final teardown decision, and repeated shutdown calls
+    /// preserve the recorded `Attempted`/`NotSent` status.
     pub cancel_status: ShutdownCancelStatus,
 }
 
@@ -1281,8 +1286,9 @@ fn control_loop(
 }
 
 /// Resolve a startup endpoint to an IPv4 address within a bounded deadline via
-/// the discovery resolver limiter. Direct IP literals bypass the limiter.
-/// Failures keep mapping to `Protocol` with the same `resolve`/`no IPv4` text.
+/// the shared discovery resolver admission pool (teardown `/cancel` has its own
+/// isolated pool). Direct IP literals bypass the limiter. Failures keep mapping
+/// to `Protocol` with the same `resolve`/`no IPv4` text.
 fn resolve_endpoint_ipv4_until(
     host: &str,
     port: u16,
@@ -1569,10 +1575,13 @@ impl StreamSession {
     /// request write) is recorded as `ShutdownCancelStatus::NotSent`, releases
     /// ownership, and is not retried by a later shutdown/Drop because a retry
     /// could cancel a successor session for the same pairing outside this
-    /// process's owner tracking. A stale handle superseded by a replacement
-    /// skips both cancellation and ownership removal without blocking on or
-    /// touching the startup lease. Kept private so cancellation stays ordered
-    /// with teardown (see [`Self::shutdown_with`]).
+    /// process's owner tracking. A bounded startup-lease wait timeout also
+    /// records a final `NotAttempted` abandonment (releasing ownership and
+    /// never retrying) rather than risking a deferred attempt against an
+    /// outside replacement. A stale handle superseded by a replacement skips
+    /// both cancellation and ownership removal without blocking on or touching
+    /// the startup lease. Kept private so cancellation stays ordered with
+    /// teardown (see [`Self::shutdown_with`]).
     fn cancel_host(&mut self) -> bool {
         self.cancel_host_with_lease_timeout(CANCEL_LEASE_WAIT_TIMEOUT, || {})
     }
@@ -1597,6 +1606,9 @@ impl StreamSession {
     ) -> bool {
         let _ = self.stop_workers();
         if self.cancel_requested {
+            // Teardown cancellation is already final: preserve the recorded
+            // Attempted/NotSent status (or NotAttempted abandonment) and never
+            // send another /cancel on a repeated shutdown/Drop.
             return false;
         }
         // A superseded handle's decision is final and must not block on the
@@ -1611,11 +1623,16 @@ impl StreamSession {
         // so wait boundedly for the lease to become available and then re-check
         // ownership under it. A replacement/startup wins via that check; a
         // failed startup releases the lease and lets the current owner cancel
-        // the old session. On timeout cancellation was not attempted, so leave
-        // `cancel_requested` false for a later shutdown/Drop retry.
+        // the old session. On timeout, abandon teardown cancellation as a final
+        // decision (leave status `NotAttempted`, release ownership if still
+        // current, and never retry on later shutdown/Drop): a deferred first
+        // attempt could target an outside caller's replacement for this pairing.
         let Ok(_lease) =
             StartupLeaseGuard::acquire_with_timeout(self.owner.key.clone(), lease_timeout, on_wait)
         else {
+            let _ = self.owner.release_if_current();
+            self.cancel_requested = true;
+            self.cancel_status = ShutdownCancelStatus::NotAttempted;
             return false;
         };
         if !self.owner.is_current() {
@@ -1645,8 +1662,11 @@ impl StreamSession {
     /// cancellation (best effort, bounded by one overall deadline), returning
     /// the cached final sample. Cancellation errors/timeouts do not confirm
     /// that the host stopped its session. Idempotent: repeated calls return the
-    /// cached sample and skip teardown, the callback, and cancellation.
-    /// Dropping a session also performs this shutdown.
+    /// cached sample and skip worker teardown and the callback. If an earlier
+    /// call unwound before cancellation, a later call completes that pending
+    /// teardown decision; otherwise later calls preserve the recorded
+    /// `cancel_status` and never send another `/cancel`. Dropping a session
+    /// also performs this shutdown.
     ///
     /// This is the only public teardown entry point (besides `Drop`): the
     /// worker-stop and cancellation steps are intentionally not exposed
@@ -1661,8 +1681,11 @@ impl StreamSession {
     /// `ShutdownCancelStatus::NotSent` in the returned and cached sample); it
     /// is not retried on later shutdown or `Drop` because the uniqueid-only
     /// `/cancel` could otherwise stop a successor session outside this
-    /// process's owner tracking. The callback sample is captured before
-    /// cancellation and always reports `ShutdownCancelStatus::NotAttempted`.
+    /// process's owner tracking. A lease-wait timeout records final
+    /// `NotAttempted` abandonment with no later attempt. Repeated shutdown
+    /// preserves the previously recorded `Attempted`/`NotSent` status. The
+    /// callback sample is captured before cancellation and always reports
+    /// `ShutdownCancelStatus::NotAttempted`.
     pub fn shutdown_with(
         &mut self,
         on_workers_stopped: impl FnOnce(ShutdownNetStats),
@@ -3062,8 +3085,8 @@ mod tests {
     }
 
     #[test]
-    fn cancel_wait_timeout_keeps_ownership_and_allows_retry() {
-        let key = lease_key("shutdown-cancel-retry-id", "127.0.0.1", 0);
+    fn cancel_wait_timeout_abandons_and_releases_without_retry() {
+        let key = lease_key("shutdown-cancel-abandon-id", "127.0.0.1", 0);
         let mut sess = session_for_shutdown_test_with_key(key.clone());
         let busy = StartupLeaseGuard::acquire(key.clone()).expect("busy lease");
         let attempted = sess.cancel_host_with_lease_timeout(Duration::from_millis(20), || {});
@@ -3073,25 +3096,30 @@ mod tests {
         );
         assert_eq!(sess.cancel_status, ShutdownCancelStatus::NotAttempted);
         assert!(
-            !sess.cancel_requested,
-            "timed-out wait must leave cancellation unrecorded for retry"
+            sess.cancel_requested,
+            "timed-out wait is a final abandoned teardown decision"
         );
         assert!(
-            sess.owner.is_current(),
-            "timed-out wait must not clear the current owner"
+            !sess.owner.is_current(),
+            "abandoned teardown releases ownership so it cannot disturb a replacement"
         );
+        assert!(owner_generation(&key).is_none());
         assert!(
             StartupLeaseGuard::acquire_with_timeout(key.clone(), Duration::from_millis(20), || {})
                 .is_err(),
-            "timed-out wait must not disturb the owner's lease"
+            "abandoning must not disturb the busy lease"
         );
         drop(busy);
         assert!(
-            sess.cancel_host_with_attempt(CANCEL_LEASE_WAIT_TIMEOUT, || {}, |_| true),
-            "current owner can retry after the busy lease clears"
+            !sess.cancel_host_with_attempt(
+                CANCEL_LEASE_WAIT_TIMEOUT,
+                || {},
+                |_| panic!("abandoned lease-timeout decision must not retry cancel")
+            ),
+            "later shutdown/Drop must not attempt the abandoned cancel"
         );
         assert!(sess.cancel_requested);
-        assert_eq!(sess.cancel_status, ShutdownCancelStatus::Attempted);
+        assert_eq!(sess.cancel_status, ShutdownCancelStatus::NotAttempted);
         assert!(!sess.owner.is_current());
     }
 

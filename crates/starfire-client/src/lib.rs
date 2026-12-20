@@ -1175,8 +1175,10 @@ impl Pipeline {
         // the stats lock before host cancellation is requested, and then issue
         // cancellation atomically inside the same session call so the handle
         // cannot be replaced between teardown and /cancel. Stats stop at
-        // worker-stop time even while /cancel is pending. The Stopped
-        // notification is sent after this teardown finishes.
+        // worker-stop time even while /cancel is pending. Drop the session
+        // before publishing the final cancel status so no later Drop can change
+        // the teardown decision after it is observed. The Stopped notification
+        // is sent after this teardown finishes.
         let shutdown_stats = sess.shutdown_with(|final_stats| {
             if let Ok(mut st) = self.stats.lock() {
                 st.publish_final(
@@ -1186,6 +1188,7 @@ impl Pipeline {
                 );
             }
         });
+        drop(sess);
         if let Ok(mut st) = self.stats.lock() {
             st.host_cancel_status = shutdown_stats.cancel_status;
         }

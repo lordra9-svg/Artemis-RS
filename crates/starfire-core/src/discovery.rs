@@ -116,6 +116,16 @@ pub(crate) fn connect_with_timeout(
     connect_until(host, port, Instant::now() + timeout)
 }
 
+/// Which bounded resolver admission pool a hostname lookup uses.
+///
+/// Teardown `/cancel` uses its own pool so stuck probes/startup/unrelated
+/// lookups cannot consume every shared slot and starve a healthy cancel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolverAdmission {
+    Shared,
+    TeardownCancel,
+}
+
 /// Resolve and connect to every address within a caller-supplied overall
 /// deadline (so callers can share one budget across resolution, connect, and
 /// later I/O). A stalled resolver thread is detached on timeout because the OS
@@ -124,6 +134,18 @@ pub(crate) fn connect_with_timeout(
 /// literals bypass resolution, resolver capacity admission, and that
 /// contention.
 pub(crate) fn connect_until(host: &str, port: u16, deadline: Instant) -> crate::Result<TcpStream> {
+    connect_until_with_admission(host, port, deadline, ResolverAdmission::Shared)
+}
+
+/// Like [`connect_until`] but selects the bounded resolver admission pool
+/// (`Shared` for normal lifecycle lookups, `TeardownCancel` to isolate
+/// teardown cancellation from shared-pool contention).
+pub(crate) fn connect_until_with_admission(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    admission: ResolverAdmission,
+) -> crate::Result<TcpStream> {
     if Instant::now() >= deadline {
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
@@ -131,7 +153,7 @@ pub(crate) fn connect_until(host: &str, port: u16, deadline: Instant) -> crate::
         )
         .into());
     }
-    let addrs = resolve_until(host, port, deadline)?;
+    let addrs = resolve_until_with_admission(host, port, deadline, admission)?;
     if addrs.is_empty() {
         return Err(crate::Error::Protocol(format!(
             "could not resolve {host}:{port}"
@@ -142,22 +164,31 @@ pub(crate) fn connect_until(host: &str, port: u16, deadline: Instant) -> crate::
     })?)
 }
 
-/// Process-wide cap on detached OS resolver workers. `to_socket_addrs` runs
+/// Process-wide caps on detached OS resolver workers. `to_socket_addrs` runs
 /// a blocking OS resolution call that cannot be cancelled; a timed-out lookup
 /// leaves its worker detached until the OS call eventually returns. Capping
 /// concurrent workers bounds how many such threads can accumulate process-wide.
 /// Capacity acquisition waits only until the caller's overall deadline and
 /// maps expiry to `TimedOut`.
 ///
-/// Tradeoff / residual: bounding detached workers turns stalls into
-/// process-wide admission contention. If `MAX_CONCURRENT_RESOLVERS` OS
-/// lookups are stuck, a subsequent healthy hostname lookup can wait for a slot
-/// until its deadline and fail `TimedOut` without ever starting its resolver
-/// call. A slot is released only when the blocking OS resolver call returns,
-/// and waiting for a slot never extends beyond the caller's overall deadline
-/// (so the connect timeline stays bounded). Direct IP literals bypass
-/// resolution entirely and take neither a slot nor any of this admission
-/// contention.
+/// Shared lifecycle lookups and teardown `/cancel` lookups use separate
+/// pools: teardown cancellation keeps its own bounded slots so stuck
+/// probes/startup/unrelated shared lookups cannot starve a healthy cancel, and
+/// teardown lookups cannot consume shared slots. Total detached workers are
+/// bounded by the sum of both pool caps.
+///
+/// Tradeoff / residual: bounding detached workers turns stalls into admission
+/// contention within the affected pool. If all `MAX_CONCURRENT_RESOLVERS`
+/// shared lookups are stuck, a subsequent healthy shared hostname lookup can
+/// wait for a slot until its deadline and fail `TimedOut` without ever starting
+/// its resolver call. Teardown cancellation has its own
+/// `MAX_CONCURRENT_TEARDOWN_CANCEL_RESOLVERS` pool, so shared stalls do not
+/// block it; if all teardown slots are themselves stuck, another teardown
+/// cancel can still time out the same way. A slot is released only when the
+/// blocking OS resolver call returns, and waiting for a slot never extends
+/// beyond the caller's overall deadline (so the connect timeline stays
+/// bounded). Direct IP literals bypass resolution entirely and take neither a
+/// slot nor any of this admission contention.
 ///
 /// There is no low-risk cancellation or fairness fix with std-only blocking
 /// resolution: stalled workers cannot be preempted, the limiter cannot tell a
@@ -166,6 +197,9 @@ pub(crate) fn connect_until(host: &str, port: u16, deadline: Instant) -> crate::
 /// growth or let one blocking call exceed the caller's deadline. Callers that
 /// need guaranteed lookup progress should prefer IP literals where possible.
 const MAX_CONCURRENT_RESOLVERS: usize = 8;
+/// Separate bounded pool for teardown `/cancel` hostname resolution so shared
+/// probe/startup pressure cannot starve teardown cancellation.
+const MAX_CONCURRENT_TEARDOWN_CANCEL_RESOLVERS: usize = 2;
 
 struct ResolverLimiter {
     limit: usize,
@@ -225,18 +259,36 @@ impl Drop for ResolverSlot<'_> {
     }
 }
 
-fn resolver_limiter() -> &'static ResolverLimiter {
-    static LIMITER: std::sync::OnceLock<ResolverLimiter> = std::sync::OnceLock::new();
-    LIMITER.get_or_init(|| ResolverLimiter::new(MAX_CONCURRENT_RESOLVERS))
+fn resolver_limiter(admission: ResolverAdmission) -> &'static ResolverLimiter {
+    match admission {
+        ResolverAdmission::Shared => {
+            static LIMITER: std::sync::OnceLock<ResolverLimiter> = std::sync::OnceLock::new();
+            LIMITER.get_or_init(|| ResolverLimiter::new(MAX_CONCURRENT_RESOLVERS))
+        }
+        ResolverAdmission::TeardownCancel => {
+            static LIMITER: std::sync::OnceLock<ResolverLimiter> = std::sync::OnceLock::new();
+            LIMITER.get_or_init(|| ResolverLimiter::new(MAX_CONCURRENT_TEARDOWN_CANCEL_RESOLVERS))
+        }
+    }
 }
 
-/// Resolve `host:port` to every address within `deadline`, using the
+/// Resolve `host:port` to every address within `deadline`, using the shared
 /// process-wide bounded resolver limiter. Direct IP literals bypass resolution
 /// and the limiter, returning immediately even if the deadline has passed.
 pub(crate) fn resolve_until(
     host: &str,
     port: u16,
     deadline: Instant,
+) -> crate::Result<Vec<SocketAddr>> {
+    resolve_until_with_admission(host, port, deadline, ResolverAdmission::Shared)
+}
+
+/// Like [`resolve_until`] but selects the bounded resolver admission pool.
+pub(crate) fn resolve_until_with_admission(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    admission: ResolverAdmission,
 ) -> crate::Result<Vec<SocketAddr>> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
@@ -248,7 +300,7 @@ pub(crate) fn resolve_until(
         )
         .into());
     }
-    let slot = resolver_limiter().acquire(host, port, deadline)?;
+    let slot = resolver_limiter(admission).acquire(host, port, deadline)?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let host_owned = host.to_string();
     let _resolver = std::thread::Builder::new()
@@ -700,6 +752,23 @@ mod tests {
             .expect("direct IP bypasses resolution");
         let expected: SocketAddr = "127.0.0.1:47984".parse().unwrap();
         assert_eq!(direct, vec![expected]);
+        let direct_teardown = resolve_until_with_admission(
+            "127.0.0.1",
+            47984,
+            Instant::now(),
+            ResolverAdmission::TeardownCancel,
+        )
+        .expect("direct IP bypasses teardown resolver admission too");
+        assert_eq!(direct_teardown, vec![expected]);
+    }
+
+    #[test]
+    fn resolver_admission_uses_separate_bounded_pools() {
+        let shared = resolver_limiter(ResolverAdmission::Shared);
+        let teardown = resolver_limiter(ResolverAdmission::TeardownCancel);
+        assert!(!std::ptr::eq(shared, teardown));
+        assert_eq!(shared.limit, MAX_CONCURRENT_RESOLVERS);
+        assert_eq!(teardown.limit, MAX_CONCURRENT_TEARDOWN_CANCEL_RESOLVERS);
     }
 
     #[test]

@@ -8,6 +8,7 @@
 
 use std::time::Duration;
 
+use crate::discovery::ResolverAdmission;
 use crate::hex;
 use crate::https::{HttpsClient, RequestFailure};
 use crate::pairing::crypto::random_bytes;
@@ -223,7 +224,13 @@ impl PairedClient {
         let path = launch_query("/launch", &self.uniqueid, app_id, config, &rikey, rikey_id);
         let resp = self
             .https
-            .get_with_phase(&self.host, self.https_port, &path, self.timeout)
+            .get_with_phase(
+                &self.host,
+                self.https_port,
+                &path,
+                self.timeout,
+                ResolverAdmission::Shared,
+            )
             .map_err(launch_transport_failure)?;
         if resp.status != 200 {
             return Err(launch_http_failure(&path, resp.status));
@@ -262,16 +269,22 @@ impl PairedClient {
     /// attempted cancellation (`ShutdownCancelStatus::NotSent` vs
     /// `Attempted`). Teardown still makes at most one attempt: a non-send is
     /// not automatically retried across later shutdown/Drop because a later
-    /// uniqueid-only cancel could stop a successor session. Non-200 responses
-    /// are post-write and stay marked as written.
+    /// uniqueid-only cancel could stop a successor session. Hostname
+    /// resolution uses the isolated teardown-cancel admission pool so unrelated
+    /// shared lookups cannot starve it. Non-200 responses are post-write and
+    /// stay marked as written.
     pub(crate) fn cancel_with_timeout_phase(
         &self,
         timeout: Duration,
     ) -> std::result::Result<(), RequestFailure> {
         let path = format!("/cancel?uniqueid={}", self.uniqueid);
-        let resp = self
-            .https
-            .get_with_phase(&self.host, self.https_port, &path, timeout)?;
+        let resp = self.https.get_with_phase(
+            &self.host,
+            self.https_port,
+            &path,
+            timeout,
+            ResolverAdmission::TeardownCancel,
+        )?;
         if resp.status != 200 {
             return Err(RequestFailure::possibly_sent(crate::Error::Protocol(
                 format!("{path}: HTTP {}", resp.status),
