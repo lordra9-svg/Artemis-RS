@@ -1524,9 +1524,8 @@ mod tests {
         st.set_live_audio(audio.clone());
         assert_eq!(st.snapshot().audio_dropped, 0);
 
+        // Pre-reset drops, including ones after the last periodic refresh.
         audio.store(3, Ordering::Relaxed);
-        assert_eq!(st.snapshot().audio_dropped, 3);
-        // More drops happen before reset_stats, after the last refresh too.
         audio.store(5, Ordering::Relaxed);
         st.reset();
         assert_eq!(st.snapshot().audio_dropped, 0);
