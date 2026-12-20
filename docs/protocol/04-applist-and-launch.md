@@ -95,6 +95,18 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   (case-insensitive DNS name, canonical IP literal) + HTTPS port + `uniqueid` so
   same-process attempts to the same cancellation target serialize across stale
   cancel, launch, and cleanup; different hosts/ports or uniqueids do not block.
+- **Startup lease hold bound and admission wait:** one attempt's bounded lease
+  hold is 59 s worst case: stale `/cancel` + `/launch` each use the fixed 15 s
+  overall mTLS request deadline (30 s), RTSP handshake uses a shared 10 s
+  deadline across OPTIONS..PLAY, endpoint resolution uses a shared 10 s deadline
+  across the three lookups, ENet control connect uses a 6 s retry window plus
+  one in-flight 1 s attempt (7 s), and an armed startup cleanup `/cancel` after a
+  post-launch failure can add 2 s. Direct IP literals skip resolution, but the
+  wait bound covers the full path. The same-key waiter timeout is 65 s, above
+  this 59 s maximum with scheduling margin, so a valid incumbent startup path
+  does not make a waiter time out prematurely while admission stays bounded.
+  Under repeated same-key contention a waiter can still time out; timing out
+  never disturbs the active owner's lease.
 - **No pre-launch stale-cancel retry:** startup sends the initial stale-session
   `/cancel` at most once. Retrying after a failed attempt (even a pre-write
   connect/TLS failure) is unsafe: once connectivity returns, another authorized
@@ -120,6 +132,15 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   deadline is kept deliberately; the paired-client request timeout is fixed at
   15 s with no public override, and startup cleanup still resolves an ambiguous
   post-write outcome.
+- **RTSP shared-budget rollback cliff:** after a confirmed `/launch`, startup
+  cleanup also runs when the RTSP handshake fails. The handshake uses one shared
+  10 s deadline across all seven requests (see
+  [05-rtsp.md](05-rtsp.md#startup-handshake-budget-and-confirmed-launch-rollback)),
+  so a host whose individually valid exchanges together exceed that budget is
+  cancelled. Skipping cleanup would orphan the confirmed host session, and
+  per-request deadlines would let seven slow exchanges hold the startup lease
+  for up to ~70 s. The bounded shared budget plus cleanup is deliberate; see
+  [05-rtsp.md](05-rtsp.md) for the rationale.
 
 ## Output of this phase
 

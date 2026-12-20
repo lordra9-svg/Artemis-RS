@@ -13,6 +13,12 @@ use crate::https::{HttpsClient, RequestFailure};
 use crate::pairing::crypto::random_bytes;
 use crate::serverinfo::ServerInfo;
 
+/// Overall deadline for one paired-client mTLS request (`/serverinfo`,
+/// `/applist`, `/launch`, `/resume`, `/cancel`), spanning connect, TLS
+/// handshake, request write, and response read. Startup lease admission and
+/// docs/protocol/04-applist-and-launch.md rely on this fixed bound.
+pub(crate) const PAIRED_REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
+
 /// A launchable app from `/applist`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct App {
@@ -103,7 +109,7 @@ impl PairedClient {
             host: host.to_string(),
             https_port,
             uniqueid: uniqueid.to_string(),
-            timeout: Duration::from_secs(15),
+            timeout: PAIRED_REQUEST_TIMEOUT,
         }
     }
 

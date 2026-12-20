@@ -57,6 +57,37 @@ The header is the hex of the host's random ping bytes, but Starfire sends the
 legacy literal `"PING"` to the media ports (it advertises `featureFlags:0`, so
 the host accepts it). Details in [06-control-enet.md].
 
+## Startup handshake budget and confirmed-launch rollback
+
+While startup holds the per-cancellation-target startup lease
+([04-applist-and-launch.md](04-applist-and-launch.md)), the RTSP handshake is
+bounded by **one shared 10 s deadline across all seven exchanges**, not a 10 s
+allowance per request (`STARTUP_RTSP_TIMEOUT`, enforced by
+`RtspClient::handshake` / `DeadlineStream`). Connect, request write, and the
+response reads for every request spend from that same deadline.
+
+- **Why shared:** a host that slows each valid reply but stays under the old
+  per-request 10 s timeout could otherwise stretch OPTIONS..PLAY to ~70 s while
+  holding the startup lease and blocking same-key admission. The shared budget
+  bounds that phase and is included in the startup lease hold bound that sizes
+  `STARTUP_LEASE_WAIT_TIMEOUT` (65 s, above the 59 s worst-case holder path; see
+  [04-applist-and-launch.md](04-applist-and-launch.md)).
+- **Deliberate tradeoff / residual cliff:** if the seven exchanges are each
+  individually valid but their combined time exceeds 10 s, the handshake fails
+  even though no request was malformed or hung. Because `/launch` already
+  succeeded and confirmed a host session, startup cleanup then sends the
+  best-effort uniqueid-only `/cancel`, rolling back that confirmed launch.
+  There is no way to remove this cliff while keeping all three guarantees:
+  (a) bounded startup admission, (b) a bounded handshake while the lease is
+  held, and (c) no orphaned host session after a confirmed launch. Skipping
+  cleanup would leave the host session running; per-request or unbounded
+  deadlines restore the ~70 s lease hold; the protocol supplies neither a
+  host response-time bound nor a session-scoped cancel token that could make
+  rollback conditional or harmless. The shared 10 s budget and confirmed-launch
+  cleanup are therefore kept intentionally. Any future budget change must keep
+  the startup lease hold bound below `STARTUP_LEASE_WAIT_TIMEOUT` and update
+  both protocol notes.
+
 ## Goal
 
 Negotiate the concrete media + control streams: their formats, FEC parameters,

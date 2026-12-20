@@ -115,11 +115,28 @@ const POOL_LIMIT: usize = 1024;
 const CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
 /// Maximum time a start attempt waits for another attempt's startup lease on
 /// the same cancellation target before failing instead of blocking forever.
-const STARTUP_LEASE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+///
+/// Must exceed the worst-case time one attempt can hold the lease:
+///   * stale `/cancel` + `/launch`: 2 x 15 s overall mTLS request deadlines
+///   * RTSP handshake: 10 s shared deadline across OPTIONS..PLAY
+///   * endpoint resolution: 10 s shared deadline across the three lookups
+///   * ENet control connect: 7 s = 6 s retry window + one 1 s in-flight attempt
+///   * armed startup cleanup `/cancel` after a post-launch failure: 2 s
+/// Total: 59 s. 65 s leaves scheduling margin while keeping admission bounded.
+/// Under repeated same-key contention a waiter can still time out; timing out
+/// does not disturb the current owner's lease.
+const STARTUP_LEASE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(65);
 /// Maximum time teardown cancellation waits for a transient same-target
 /// lifecycle lease before giving up without recording cancellation, so a later
 /// shutdown/Drop can retry instead of losing the host cancel permanently.
 const CANCEL_LEASE_WAIT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Retry window for the ENet control connect in `control_loop` while the
+/// startup lease is held. A final attempt started before the window expires can
+/// run one `CONTROL_CONNECT_ATTEMPT_TIMEOUT`, so the phase is bounded by the
+/// sum of the two.
+const CONTROL_CONNECT_RETRY_WINDOW: std::time::Duration = std::time::Duration::from_secs(6);
+/// Per-attempt ENet control connect timeout. See `CONTROL_CONNECT_RETRY_WINDOW`.
+const CONTROL_CONNECT_ATTEMPT_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(1);
 /// Overall budget for resolving the control/video/audio endpoint addresses
 /// after RTSP PLAY. Shared across the three lookups and enforced by the
 /// discovery resolver limiter so a stalled OS resolver cannot hold the startup
@@ -129,7 +146,16 @@ const STARTUP_RESOLVE_TIMEOUT: std::time::Duration = std::time::Duration::from_s
 /// startup lease is held. All seven requests share this one deadline in
 /// `RtspClient::handshake`, so individually slow-but-valid replies cannot
 /// multiply the timeout and hold the lease past the same-key waiter's
-/// `STARTUP_LEASE_WAIT_TIMEOUT`.
+/// `STARTUP_LEASE_WAIT_TIMEOUT` (which covers this phase in the startup lease
+/// hold bound).
+///
+/// Deliberate tradeoff: a host whose seven otherwise valid exchanges fit their
+/// individual request budgets but exceed this shared budget fails the handshake
+/// after `/launch` already confirmed a host session, so startup cleanup sends
+/// `/cancel` and rolls back that launch. Skipping cleanup would orphan the host
+/// session, and per-request deadlines would let seven slow exchanges hold the
+/// lease for up to ~70 s. Any finite shared budget has this cliff; see
+/// docs/protocol/05-rtsp.md.
 const STARTUP_RTSP_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(10);
 /// Bounded session-event queue capacity: enough for a keyframe-sized burst
 /// while the consumer is briefly busy, without unbounded growth if it stalls.
@@ -203,7 +229,11 @@ impl EventShared {
 /// held; cancel errors are ignored and the original launch/start error is
 /// preserved. A definitive launch rejection (host responded launch refused, or
 /// the request was never sent) did not commit a host session, so it disarms the
-/// guard and must not send another cancel. Disarm on success too.
+/// guard and must not send another cancel. Disarm on success too. A confirmed
+/// launch whose RTSP handshake exceeded the shared `STARTUP_RTSP_TIMEOUT`
+/// budget (even if each exchange was individually valid) still takes this
+/// cleanup path; see `STARTUP_RTSP_TIMEOUT` and docs/protocol/05-rtsp.md for
+/// that bounded-rollback tradeoff.
 ///
 /// The protocol's `/cancel` identifies only `uniqueid` (and the destination
 /// host/HTTPS port), with no attempt or session token, so this cleanup cancel
@@ -1105,12 +1135,14 @@ fn control_loop(
     // Input must go out the moment it is queued.
     starfire_rt::promote_current_thread(starfire_rt::Role::Network);
     // The control channel must connect before any RTP can flow (the host
-    // derives its send source address from this peer). Retry briefly.
-    let deadline = Instant::now() + Duration::from_secs(6);
+    // derives its send source address from this peer). Retry within a bounded
+    // window; a final attempt in flight can add one attempt timeout, and both
+    // are counted in the startup lease hold bound.
+    let deadline = Instant::now() + CONTROL_CONNECT_RETRY_WINDOW;
     let mut last_err = String::new();
     let mut control = None;
     while Instant::now() < deadline {
-        match ControlChannel::connect(addr, connect_data, 1, 0, Duration::from_secs(1)) {
+        match ControlChannel::connect(addr, connect_data, 1, 0, CONTROL_CONNECT_ATTEMPT_TIMEOUT) {
             Ok(c) => {
                 control = Some(c);
                 break;
@@ -2493,6 +2525,33 @@ mod tests {
             StartupLeaseGuard::acquire_with_timeout(key, Duration::from_millis(200), || {})
                 .expect("lease free after owner drop");
         drop(reacquired);
+    }
+
+    #[test]
+    fn startup_lease_waiter_outlasts_bounded_holder_path() {
+        // One attempt's worst-case lease hold: two paired-client request
+        // deadlines (stale /cancel + /launch), shared RTSP handshake, shared
+        // endpoint resolution, ENet control connect window + one in-flight
+        // attempt, and armed startup cleanup /cancel after a post-launch error.
+        let holder_bound = Duration::from_secs(
+            2 * crate::launch::PAIRED_REQUEST_TIMEOUT.as_secs()
+                + CONTROL_CONNECT_RETRY_WINDOW.as_secs()
+                + CONTROL_CONNECT_ATTEMPT_TIMEOUT.as_secs()
+                + STARTUP_RTSP_TIMEOUT.as_secs()
+                + STARTUP_RESOLVE_TIMEOUT.as_secs()
+                + CANCEL_TIMEOUT.as_secs(),
+        );
+        assert_eq!(
+            holder_bound,
+            Duration::from_secs(59),
+            "documented startup lease hold bound drifted; update comments and protocol docs"
+        );
+        assert!(
+            STARTUP_LEASE_WAIT_TIMEOUT > holder_bound,
+            "same-key waiter timeout {:?} must exceed worst-case holder path {:?}",
+            STARTUP_LEASE_WAIT_TIMEOUT,
+            holder_bound
+        );
     }
 
     #[test]
