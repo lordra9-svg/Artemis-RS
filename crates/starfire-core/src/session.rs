@@ -237,6 +237,12 @@ impl EventShared {
 /// cleanup path; see `STARTUP_RTSP_TIMEOUT` and docs/protocol/05-rtsp.md for
 /// that bounded-rollback tradeoff.
 ///
+/// Cleanup is also gated by the same incumbent-owner policy as startup stale
+/// cancellation: if an owner existed before this start waited for the lease or
+/// a prior start registered one while it queued, this start is not allowed to
+/// act on the target and rollback skips `/cancel` instead of stopping the
+/// incumbent's live session.
+///
 /// The protocol's `/cancel` identifies only `uniqueid` (and the destination
 /// host/HTTPS port), with no attempt or session token, so this cleanup cancel
 /// cannot be distinguished from cancelling a successor session for the same
@@ -246,13 +252,21 @@ impl EventShared {
 /// a host/protocol change.
 struct StartupCancel<'a> {
     client: &'a crate::launch::PairedClient,
+    key: &'a StartupLeaseKey,
+    owner_before_wait: Option<u64>,
     armed: bool,
 }
 
 impl<'a> StartupCancel<'a> {
-    fn new(client: &'a crate::launch::PairedClient) -> Self {
+    fn new(
+        client: &'a crate::launch::PairedClient,
+        key: &'a StartupLeaseKey,
+        owner_before_wait: Option<u64>,
+    ) -> Self {
         Self {
             client,
+            key,
+            owner_before_wait,
             armed: true,
         }
     }
@@ -260,11 +274,15 @@ impl<'a> StartupCancel<'a> {
     fn disarm(&mut self) {
         self.armed = false;
     }
+
+    fn should_cancel(&self) -> bool {
+        self.armed && startup_may_clear_stale_session(self.key, self.owner_before_wait)
+    }
 }
 
 impl Drop for StartupCancel<'_> {
     fn drop(&mut self) {
-        if self.armed {
+        if self.should_cancel() {
             let _ = self.client.cancel_with_timeout(CANCEL_TIMEOUT);
         }
     }
@@ -1383,7 +1401,7 @@ impl StreamSession {
         // unconfirmed launch error may have committed, so keep the guard armed
         // to cancel best-effort while still holding the lease. The original
         // launch/start error wins (with stale-cancel context when needed).
-        let mut startup_cancel = StartupCancel::new(&client);
+        let mut startup_cancel = StartupCancel::new(&client, &cancel_key, owner_before_wait);
         let session = match client.launch_attempt(app_id, launch) {
             Ok(session) => session,
             Err(failure) => {
@@ -1611,6 +1629,15 @@ impl StreamSession {
     /// both cancellation and ownership removal without blocking on or touching
     /// the startup lease. Kept private so cancellation stays ordered with
     /// teardown (see [`Self::shutdown_with`]).
+    ///
+    /// Residual contended-lease/outside-caller race: if this owner waits for a
+    /// contended same-target lease and its holder exits without registering an
+    /// owner, local ownership can still be current after acquisition, while an
+    /// outside caller may have replaced the host session during the wait. A
+    /// uniqueid-only `/cancel` cannot distinguish that replacement and could
+    /// stop it. The bounded wait is kept because abandoning whenever the lease
+    /// is briefly held would permanently lose the live owner's cancel; closing
+    /// this race needs a host session/attempt token.
     fn cancel_host(&mut self) -> bool {
         self.cancel_host_with_lease_timeout(CANCEL_LEASE_WAIT_TIMEOUT, || {})
     }
@@ -1652,7 +1679,9 @@ impl StreamSession {
         // so wait boundedly for the lease to become available and then re-check
         // ownership under it. A replacement/startup wins via that check; a
         // failed startup releases the lease and lets the current owner cancel
-        // the old session. On timeout, abandon teardown cancellation as a final
+        // the old session (see cancel_host's residual outside-replacement note
+        // for what local ownership cannot observe during this wait). On timeout,
+        // abandon teardown cancellation as a final
         // decision (leave status `NotAttempted`, release ownership if still
         // current, and never retry on later shutdown/Drop): a deferred first
         // attempt could target an outside caller's replacement for this pairing.
@@ -2729,6 +2758,44 @@ mod tests {
         );
         drop(incumbent);
         assert!(SessionOwner::current_generation(&key).is_none());
+    }
+
+    #[test]
+    fn startup_cancel_skips_rollback_for_incumbent_owner() {
+        let key = lease_key("startup-cancel-incumbent-owner-id", "127.0.0.1", 0);
+        let identity =
+            crate::pairing::ClientIdentity::generate("starfire-startup-cancel-test").unwrap();
+        let https =
+            crate::https::HttpsClient::new(&identity.cert_pem, &identity.key_pem, None).unwrap();
+        let client =
+            crate::launch::PairedClient::new(https, &key.host, key.https_port, &key.uniqueid);
+        let incumbent = SessionOwner::register(key.clone());
+        let guard = StartupCancel::new(&client, &key, None);
+        assert!(
+            !guard.should_cancel(),
+            "failed-start rollback must skip when an incumbent owner is live"
+        );
+        drop(guard);
+        assert!(
+            incumbent.is_current(),
+            "dropping a gated rollback guard must not disturb the incumbent owner"
+        );
+        drop(incumbent);
+
+        let guard_owner_changed = StartupCancel::new(&client, &key, Some(1));
+        assert!(
+            !guard_owner_changed.should_cancel(),
+            "rollback must skip when an owner existed before or during the wait"
+        );
+        drop(guard_owner_changed);
+
+        let mut fresh = StartupCancel::new(&client, &key, None);
+        assert!(
+            fresh.should_cancel(),
+            "a fresh start with no incumbent keeps cleanup rollback"
+        );
+        fresh.disarm();
+        assert!(!fresh.should_cancel());
     }
 
     #[test]

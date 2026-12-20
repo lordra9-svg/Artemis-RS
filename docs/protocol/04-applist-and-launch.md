@@ -168,6 +168,20 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   replacement. The client publishes `ClientStats::host_cancel_status` only
   after fully dropping the session, so the final teardown decision is complete
   before it is visible (final counters are still published before cancellation).
+  Residual contended-lease/outside-caller race: if an owner waits for a
+  contended same-target startup lease and the holder exits without registering
+  an owner, an outside caller can replace the host session during that bounded
+  wait; local owner-generation checks cannot observe the outside replacement and
+  the subsequent first uniqueid-only `/cancel` can stop it. The bounded wait is
+  kept because abandoning whenever the lease is briefly held would permanently
+  lose the live owner's cancel; eliminating this race requires a host
+  session/attempt token.
+- **Managed startup rollback owner guard:** a start that queued behind an
+  incumbent owner (or saw an owner registered during its wait) is not allowed
+  to act on the target, so both its initial stale-session `/cancel` and its
+  armed failed-start/RTSP rollback `/cancel` are skipped to protect the
+  incumbent's live session. A fresh start with no incumbent owner keeps the
+  single cleanup rollback behavior.
 - **Teardown-cancel resolver isolation:** teardown `/cancel` hostname
   resolution uses a separate bounded resolver admission pool from probes,
   startup, and unrelated targets, so stuck shared lookups cannot consume every
