@@ -270,6 +270,15 @@ impl Drop for StartupCancel<'_> {
     }
 }
 
+/// Decide whether this startup may send its initial stale-session `/cancel`
+/// while holding the startup lease. `owner_before_wait` is the target's local
+/// owner generation captured before waiting for the lease. If an owner existed
+/// before the wait or a prior start registered one while this start was queued,
+/// skip the stale cancel so this start cannot cancel an incumbent live session.
+fn startup_may_clear_stale_session(key: &StartupLeaseKey, owner_before_wait: Option<u64>) -> bool {
+    owner_before_wait.is_none() && SessionOwner::current_generation(key).is_none()
+}
+
 /// Send the initial stale-session `/cancel` before launch at most once and
 /// keep any failure so a later launch error reports it. No retry is attempted:
 /// the protocol's `/cancel` identifies only `uniqueid` (no attempt or session
@@ -468,6 +477,14 @@ impl SessionOwner {
             .unwrap_or_else(|e| e.into_inner())
             .get(&self.key)
             .is_some_and(|generation| *generation == self.generation)
+    }
+
+    fn current_generation(key: &StartupLeaseKey) -> Option<u64> {
+        session_owners()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .get(key)
+            .copied()
     }
 
     /// Remove this owner only when it is still the latest generation.
@@ -1337,17 +1354,29 @@ impl StreamSession {
         // different cancellation target do not block each other.
         let (cancel_host, cancel_port) = client.cancel_target();
         let cancel_key = StartupLeaseKey::new(client.unique_id(), cancel_host, cancel_port);
+        // Capture the local owner generation before waiting for the lease so a
+        // queued start can detect an owner registered by an earlier start while
+        // it waited (that earlier start registers ownership before releasing
+        // the lease).
+        let owner_before_wait = SessionOwner::current_generation(&cancel_key);
         let lease = StartupLeaseGuard::acquire(cancel_key.clone())?;
 
         // Clear any stale session first (e.g. a prior client that didn't tear
         // down cleanly) so launch doesn't 400 with "app already running". A
-        // production client would `resume()` an owned session instead. Send
-        // at most one attempt: uniqueid-only `/cancel` has no attempt/session
-        // token, so retrying after a connectivity failure could cancel a
-        // successor launched by an outside caller once connectivity returns.
-        // Keep any failure so a later launch error reports both instead of
-        // hiding why the stale session was not cleared.
-        let stale_cancel = clear_stale_session(&client);
+        // production client would `resume()` an owned session instead. Under
+        // the lease, skip this when a local owner already exists or was
+        // registered while this start queued: otherwise a queued start could
+        // cancel the incumbent's live session before its own launch is refused.
+        // Send at most one attempt: uniqueid-only `/cancel` has no
+        // attempt/session token, so retrying after a connectivity failure could
+        // cancel a successor launched by an outside caller once connectivity
+        // returns. Keep any failure so a later launch error reports both
+        // instead of hiding why the stale session was not cleared.
+        let stale_cancel = if startup_may_clear_stale_session(&cancel_key, owner_before_wait) {
+            clear_stale_session(&client)
+        } else {
+            Ok(())
+        };
         // Arm cleanup before launch: a definitive launch rejection did not
         // commit a host session, so disarm instead of sending a second cancel
         // (it could stop a successor launched by an outside caller); an
@@ -2640,6 +2669,66 @@ mod tests {
             StartupLeaseGuard::acquire_with_timeout(key, Duration::from_millis(200), || {})
                 .expect("lease free after owner drop");
         drop(reacquired);
+    }
+
+    #[test]
+    fn queued_second_start_skips_stale_cancel_for_incumbent_live_session() {
+        let key = lease_key("queued-stale-cancel-owner-id", "127.0.0.1", 0);
+        let first_lease = StartupLeaseGuard::acquire(key.clone()).expect("first startup lease");
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let (result_tx, result_rx) = mpsc::channel();
+        let waiter_key = key.clone();
+        let waiter = std::thread::spawn(move || {
+            // Capture before waiting, like StreamSession::start.
+            let owner_before_wait = SessionOwner::current_generation(&waiter_key);
+            let mut waiting_tx = Some(waiting_tx);
+            let lease = StartupLeaseGuard::acquire_with(waiter_key.clone(), || {
+                if let Some(tx) = waiting_tx.take() {
+                    let _ = tx.send(());
+                }
+            })
+            .expect("queued second start lease");
+            let identity =
+                crate::pairing::ClientIdentity::generate("starfire-stale-cancel-test").unwrap();
+            let https = crate::https::HttpsClient::new(&identity.cert_pem, &identity.key_pem, None)
+                .unwrap();
+            // Port 0 would fail immediately if the stale cancel were attempted.
+            let client = crate::launch::PairedClient::new(
+                https,
+                &waiter_key.host,
+                waiter_key.https_port,
+                &waiter_key.uniqueid,
+            );
+            let stale_ok = if startup_may_clear_stale_session(&waiter_key, owner_before_wait) {
+                clear_stale_session(&client).is_ok()
+            } else {
+                true
+            };
+            let _ = result_tx.send((owner_before_wait, stale_ok));
+            drop(lease);
+        });
+        waiting_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("second start must wait behind first startup lease");
+        // First start registers its live session owner before releasing lease.
+        let incumbent = SessionOwner::register(key.clone());
+        drop(first_lease);
+        let (owner_before_wait, stale_ok) = result_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("queued second start finishes after first releases lease");
+        waiter.join().unwrap();
+        assert!(owner_before_wait.is_none());
+        assert!(
+            stale_ok,
+            "queued second start must skip stale cancel for the incumbent live owner"
+        );
+        assert_eq!(
+            SessionOwner::current_generation(&key),
+            Some(incumbent.generation),
+            "incumbent live owner must remain current"
+        );
+        drop(incumbent);
+        assert!(SessionOwner::current_generation(&key).is_none());
     }
 
     #[test]

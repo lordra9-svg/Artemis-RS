@@ -984,6 +984,10 @@ mod tests {
             .launch(&desktop.id, &LaunchConfig::default())
             .expect("launch");
 
+        // The 10 s timeout is one cumulative budget for all seven OPTIONS..PLAY
+        // exchanges, not a per-request allowance. This is a direct caller, so a
+        // handshake failure after launch would need explicit host-session
+        // cancel/recovery (managed StreamSession performs rollback cleanup).
         let mut rtsp = RtspClient::new(&session.rtsp_url, Duration::from_secs(10)).expect("client");
         // handshake() runs OPTIONS/DESCRIBE/SETUP×3/ANNOUNCE/PLAY; ANNOUNCE 200 is
         // required for the host to arm — a missing mandatory SDP attr is a 400.

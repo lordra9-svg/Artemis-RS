@@ -150,6 +150,13 @@ impl RtspResponse {
 
 /// An RTSP client for one host. Each request opens a fresh connection (Sunshine
 /// closes after every response); the CSeq counter spans the whole exchange.
+///
+/// The constructor `timeout` is one cumulative budget for the entire
+/// `OPTIONS..PLAY` handshake when used via [`handshake`](Self::handshake), not
+/// a per-request allowance. Direct callers that call `handshake` after
+/// `/launch` must size `timeout` for all seven exchanges and arrange
+/// host-session cancel/recovery on handshake error; the managed
+/// `StreamSession::start` path performs startup rollback cleanup automatically.
 pub struct RtspClient {
     host: String,
     port: u16,
@@ -160,6 +167,14 @@ pub struct RtspClient {
 
 impl RtspClient {
     /// Build from an `rtsp://host:port` URL (the `sessionUrl0` from `/launch`).
+    ///
+    /// `timeout` is one cumulative budget for [`handshake`](Self::handshake)
+    /// across all seven `OPTIONS..PLAY` exchanges (and the overall deadline for
+    /// one standalone [`request`](Self::request)/[`announce`](Self::announce)
+    /// call). Direct callers must size it for the full handshake and arrange
+    /// host-session cancel/recovery if the handshake fails; `/launch` may
+    /// already have created/armed a host session. Managed
+    /// `StreamSession::start` performs that rollback cleanup.
     pub fn new(rtsp_url: &str, timeout: Duration) -> crate::Result<Self> {
         let rest = rtsp_url
             .strip_prefix("rtsp://")
@@ -194,6 +209,8 @@ impl RtspClient {
 
     /// Send one request on a fresh connection and read the response within one
     /// overall deadline (`timeout`) covering connect, write, and all reads.
+    /// (`handshake` instead shares one `timeout` budget across all seven
+    /// exchanges rather than allowing `timeout` per request.)
     pub fn request(
         &mut self,
         method: &str,
@@ -352,6 +369,12 @@ impl RtspClient {
     /// PLAY` — and return the session binding. The ANNOUNCE arms the host's
     /// session (without it, PLAY 200s but the host never streams). After this the
     /// host is ready to stream once the client pings the media ports.
+    ///
+    /// The constructor `timeout` is one cumulative deadline across all seven
+    /// exchanges, not a per-request timeout. Direct callers that launched the
+    /// app must size it for the full handshake and, on error, arrange
+    /// host-session cancel/recovery themselves; managed `StreamSession::start`
+    /// performs confirmed-launch rollback cleanup automatically.
     pub fn handshake(&mut self, cfg: &AnnounceConfig) -> crate::Result<RtspSession> {
         const GS: (&str, &str) = ("X-GS-ClientVersion", "14");
         let target = self.target.clone();

@@ -87,6 +87,15 @@ response reads for every request spend from that same deadline.
   cleanup are therefore kept intentionally. Any future budget change must keep
   the startup lease hold bound below `STARTUP_LEASE_WAIT_TIMEOUT` and update
   both protocol notes.
+- **Direct `RtspClient` callers:** `RtspClient::new(..., timeout)` sets one
+  cumulative budget for `handshake` across all seven `OPTIONS..PLAY` exchanges,
+  not a per-request timeout (`request`/`announce` use the same value as a
+  standalone request deadline). A direct caller that calls `handshake` after
+  `/launch` must size `timeout` for the full handshake and, on handshake
+  error, arrange host-session cancel/recovery itself: `/launch` may already
+  have created/armed a host session, and a direct `RtspClient` has no automatic
+  rollback. The managed `StreamSession` path performs the confirmed-launch
+  cleanup described above.
 
 ## Goal
 

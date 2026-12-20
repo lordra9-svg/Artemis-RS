@@ -519,6 +519,10 @@ impl StatsState {
 
     fn reset(&mut self) {
         let (codec, resolution, rtt) = (self.codec, self.resolution, self.rtt);
+        // Teardown outcome is lifecycle state, not a measurement counter;
+        // preserving it keeps a completed Attempted/NotSent result visible
+        // across a stats reset.
+        let host_cancel_status = self.host_cancel_status;
         let (live_net, live_reassembly, live_audio) = (
             self.live_net.clone(),
             self.live_reassembly.clone(),
@@ -555,6 +559,7 @@ impl StatsState {
         self.audio_dropped = audio_dropped;
         self.audio_dropped_base = audio_dropped;
         self.live_audio = live_audio;
+        self.host_cancel_status = host_cancel_status;
     }
 
     fn snapshot(&self) -> ClientStats {
@@ -827,6 +832,8 @@ impl Client {
     }
 
     /// Start a fresh measurement window (e.g. after the stream has settled).
+    /// The final teardown outcome `host_cancel_status` is lifecycle state, not
+    /// a measurement counter, so it is preserved across this reset.
     pub fn reset_stats(&self) {
         if let Ok(mut st) = self.stats.lock() {
             st.reset();
@@ -1824,7 +1831,7 @@ mod tests {
     }
 
     #[test]
-    fn snapshot_surfaces_host_cancel_status_and_reset_clears_it() {
+    fn snapshot_surfaces_host_cancel_status_and_reset_preserves_it() {
         let mut st = StatsState::new();
         assert_eq!(
             st.snapshot().host_cancel_status,
@@ -1838,7 +1845,8 @@ mod tests {
         st.reset();
         assert_eq!(
             st.snapshot().host_cancel_status,
-            session::ShutdownCancelStatus::NotAttempted
+            session::ShutdownCancelStatus::NotSent,
+            "reset_stats must preserve the completed teardown cancel outcome"
         );
     }
 
