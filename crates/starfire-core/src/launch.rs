@@ -83,6 +83,12 @@ impl PairedClient {
         &self.uniqueid
     }
 
+    /// Destination (host, HTTPS port) that host management and `/cancel`
+    /// requests are sent to.
+    pub(crate) fn cancel_target(&self) -> (&str, u16) {
+        (&self.host, self.https_port)
+    }
+
     fn get(&self, path: &str) -> crate::Result<crate::discovery::HttpResponse> {
         self.get_within(path, self.timeout)
     }

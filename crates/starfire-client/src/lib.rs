@@ -200,9 +200,11 @@ pub struct ClientStats {
     /// Reassembly counters (FEC recoveries, lost / skipped frames, late packets).
     pub reassembly: ReassemblyStats,
     /// Socket-level counters and the receive-buffer sizes the OS granted.
-    /// Live snapshots read each field from separate relaxed atomics without
-    /// locking the receive hot path, so values can be at most one in-flight
-    /// datagram apart.
+    /// Live snapshots read each field independently from a relaxed atomic
+    /// without locking the receive hot path, so live values are approximate,
+    /// non-atomic samples with no fixed skew bound (e.g. `video_packets` and
+    /// `video_bytes` can be mutually inconsistent); after shutdown they are
+    /// the frozen final sample.
     pub net: NetStats,
     /// Control-channel round-trip time.
     pub rtt: Duration,
@@ -436,9 +438,10 @@ impl StatsState {
     fn reset(&mut self) {
         let (codec, resolution, rtt) = (self.codec, self.resolution, self.rtt);
         let (reassembly, live_net) = (self.reassembly, self.live_net.clone());
-        // Capture the live counter and network timestamp together at the
-        // reset boundary, not the stale periodic-refresh sample, and use that
-        // snapshot for both current and baseline.
+        // Capture the live counters and network timestamp at the reset
+        // boundary, not the stale periodic-refresh sample, and use that same
+        // approximate live snapshot for both current and baseline. Its fields
+        // are independent relaxed-atomic loads with no fixed skew guarantee.
         let net_started = Instant::now();
         let net = match &live_net {
             Some(snapshot) => {
@@ -1044,12 +1047,16 @@ impl Pipeline {
             }
         })();
 
-        // Wait for media/control workers to stop before reading final counters,
-        // then publish them before the caller can report Stopped.
-        let final_stats = sess.shutdown();
+        // Join media/control workers and capture frozen final counters first,
+        // publish them before any host cancellation so stats stop at worker
+        // stop time even while /cancel is pending, and only then request
+        // cancellation outside the stats mutex. The Stopped notification is
+        // sent after this teardown finishes.
+        let final_stats = sess.stop_workers();
         if let Ok(mut st) = self.stats.lock() {
             st.publish_final_net(final_stats);
         }
+        sess.cancel_host();
         outcome
     }
 

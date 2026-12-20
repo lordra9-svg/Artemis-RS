@@ -119,7 +119,9 @@ pub(crate) fn connect_with_timeout(
 /// Resolve and connect to every address within a caller-supplied overall
 /// deadline (so callers can share one budget across resolution, connect, and
 /// later I/O). A stalled resolver thread is detached on timeout because the OS
-/// resolver call itself cannot be cancelled.
+/// resolver call itself cannot be cancelled; detached workers are bounded
+/// process-wide by `ResolverLimiter` (see the residual there). Direct IP
+/// literals bypass resolution and take none of that budget or capacity.
 pub(crate) fn connect_until(host: &str, port: u16, deadline: Instant) -> crate::Result<TcpStream> {
     if Instant::now() >= deadline {
         return Err(std::io::Error::new(
@@ -139,30 +141,109 @@ pub(crate) fn connect_until(host: &str, port: u16, deadline: Instant) -> crate::
     })?)
 }
 
+/// Process-wide cap on detached OS resolver workers. `to_socket_addrs` runs
+/// a blocking OS resolution call that cannot be cancelled; a timed-out lookup
+/// leaves its worker detached until the OS call eventually returns. Capping
+/// concurrent workers bounds how many such threads can accumulate process-wide.
+/// Capacity acquisition waits only until the caller's overall deadline and
+/// maps expiry to `TimedOut`.
+///
+/// Residual: because the OS resolver cannot be cancelled, a stalled lookup
+/// still pins its worker thread (and one slot) for as long as the OS call
+/// blocks. At most `MAX_CONCURRENT_RESOLVERS` can be stuck at once; further
+/// hostname lookups wait for a slot until their deadline and then fail
+/// `TimedOut`, while direct IP literals bypass resolution (and this cap)
+/// entirely.
+const MAX_CONCURRENT_RESOLVERS: usize = 8;
+
+struct ResolverLimiter {
+    limit: usize,
+    in_flight: std::sync::Mutex<usize>,
+    wake: std::sync::Condvar,
+}
+
+impl ResolverLimiter {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            in_flight: std::sync::Mutex::new(0),
+            wake: std::sync::Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, host: &str, port: u16, deadline: Instant) -> crate::Result<ResolverSlot<'_>> {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("hostname resolution timed out for {host}:{port}"),
+                )
+                .into());
+            }
+            if *in_flight < self.limit {
+                *in_flight += 1;
+                return Ok(ResolverSlot { limiter: self });
+            }
+            let remaining = deadline.saturating_duration_since(now);
+            let (guard, _) = self
+                .wake
+                .wait_timeout(in_flight, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            in_flight = guard;
+        }
+    }
+
+    fn release(&self) {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        *in_flight = in_flight.saturating_sub(1);
+        // Wake all waiters so a waiter whose own deadline just expired cannot
+        // consume the only notification while a live waiter could take the slot.
+        self.wake.notify_all();
+    }
+}
+
+struct ResolverSlot<'a> {
+    limiter: &'a ResolverLimiter,
+}
+
+impl Drop for ResolverSlot<'_> {
+    fn drop(&mut self) {
+        self.limiter.release();
+    }
+}
+
+fn resolver_limiter() -> &'static ResolverLimiter {
+    static LIMITER: std::sync::OnceLock<ResolverLimiter> = std::sync::OnceLock::new();
+    LIMITER.get_or_init(|| ResolverLimiter::new(MAX_CONCURRENT_RESOLVERS))
+}
+
 fn resolve_until(host: &str, port: u16, deadline: Instant) -> crate::Result<Vec<SocketAddr>> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
         return Ok(vec![SocketAddr::new(ip, port)]);
     }
-    let now = Instant::now();
-    if now >= deadline {
+    if Instant::now() >= deadline {
         return Err(std::io::Error::new(
             std::io::ErrorKind::TimedOut,
             format!("timed out before resolving {host}:{port}"),
         )
         .into());
     }
-    let remaining = deadline.saturating_duration_since(now);
+    let slot = resolver_limiter().acquire(host, port, deadline)?;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let host_owned = host.to_string();
-    std::thread::Builder::new()
+    let _resolver = std::thread::Builder::new()
         .name("starfire-resolve".into())
         .spawn(move || {
             let result = (host_owned.as_str(), port)
                 .to_socket_addrs()
                 .map(|it| it.collect::<Vec<_>>());
+            drop(slot);
             let _ = tx.send(result);
         })
         .map_err(crate::Error::from)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
     match rx.recv_timeout(remaining) {
         Ok(Ok(addrs)) => Ok(addrs),
         Ok(Err(e)) => Err(e.into()),
@@ -556,6 +637,51 @@ mod tests {
             crate::Error::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::TimedOut),
             other => panic!("expected timed-out io error, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn resolver_limiter_bounds_workers_and_maps_deadline_to_timed_out() {
+        let limiter = ResolverLimiter::new(1);
+        let first = limiter
+            .acquire(
+                "first.invalid",
+                47984,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .expect("first resolver slot");
+        let started = Instant::now();
+        let err = match limiter.acquire(
+            "second.invalid",
+            47984,
+            Instant::now() + Duration::from_millis(50),
+        ) {
+            Ok(_) => panic!("slot acquisition must not exceed the cap"),
+            Err(e) => e,
+        };
+        match err {
+            crate::Error::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::TimedOut),
+            other => panic!("expected timed-out io error, got {other:?}"),
+        }
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "slot wait must end at the caller deadline"
+        );
+        drop(first);
+        let released = limiter
+            .acquire(
+                "third.invalid",
+                47984,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .expect("released resolver slot");
+        drop(released);
+
+        // Direct IP literals still bypass resolver workers/capacity (and keep
+        // their direct-address result even when the deadline has expired).
+        let direct: Vec<SocketAddr> = resolve_until("127.0.0.1", 47984, Instant::now())
+            .expect("direct IP bypasses resolution");
+        let expected: SocketAddr = "127.0.0.1:47984".parse().unwrap();
+        assert_eq!(direct, vec![expected]);
     }
 
     #[test]

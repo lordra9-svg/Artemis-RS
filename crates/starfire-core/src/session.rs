@@ -180,9 +180,17 @@ impl EventShared {
 /// Best-effort host `/cancel` cleanup for a start attempt, armed around
 /// launch and startup. Post-launch startup failures have a confirmed armed host
 /// session; a launch error is unconfirmed (the host may have committed despite
-/// a client-side timeout/error). Both run cleanup cancel while the per-uniqueid
-/// startup lease is held; cancel errors are ignored and the original
-/// launch/start error is preserved. Disarm on success.
+/// a client-side timeout/error). Both run cleanup cancel while the
+/// per-cancellation-target startup lease is held; cancel errors are ignored and
+/// the original launch/start error is preserved. Disarm on success.
+///
+/// The protocol's `/cancel` identifies only `uniqueid` (and the destination
+/// host/HTTPS port), with no attempt or session token, so this cleanup cancel
+/// cannot be distinguished from cancelling a successor session for the same
+/// paired identity. The lease below only serializes same-target attempts inside
+/// this process; another process (or code outside this lease) can still have
+/// its session stopped by this cleanup. Removing the guard is not safe without
+/// a host/protocol change.
 struct StartupCancel<'a> {
     client: &'a crate::launch::PairedClient,
     armed: bool,
@@ -209,12 +217,45 @@ impl Drop for StartupCancel<'_> {
     }
 }
 
+/// Normalize a host for the `/cancel` destination key: IP literals compare
+/// by address (so alternate IPv6 spellings map together), and DNS names are
+/// case-insensitive with an optional trailing root dot.
+fn normalize_cancel_host(host: &str) -> String {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return ip.to_string();
+    }
+    let lower = host.to_ascii_lowercase();
+    lower
+        .strip_suffix('.')
+        .filter(|stripped| !stripped.is_empty())
+        .unwrap_or(&lower)
+        .to_string()
+}
+
+/// Cancellation destination + paired identity used to scope the startup lease.
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+struct StartupLeaseKey {
+    uniqueid: String,
+    host: String,
+    https_port: u16,
+}
+
+impl StartupLeaseKey {
+    fn new(uniqueid: &str, host: &str, https_port: u16) -> Self {
+        Self {
+            uniqueid: uniqueid.to_string(),
+            host: normalize_cancel_host(host),
+            https_port,
+        }
+    }
+}
+
 fn startup_leases() -> &'static (
-    std::sync::Mutex<std::collections::HashSet<String>>,
+    std::sync::Mutex<std::collections::HashSet<StartupLeaseKey>>,
     std::sync::Condvar,
 ) {
     static LEASES: std::sync::OnceLock<(
-        std::sync::Mutex<std::collections::HashSet<String>>,
+        std::sync::Mutex<std::collections::HashSet<StartupLeaseKey>>,
         std::sync::Condvar,
     )> = std::sync::OnceLock::new();
     LEASES.get_or_init(|| {
@@ -225,25 +266,37 @@ fn startup_leases() -> &'static (
     })
 }
 
-/// Process-wide lease per paired-client uniqueid covering initial stale cancel,
-/// launch, and startup cleanup. Because cleanup `/cancel` identifies the client
-/// only by uniqueid, another attempt for the same paired identity must not
-/// launch until this attempt can no longer send its cleanup cancel.
+/// Process-wide lease per paired-client cancellation target covering initial
+/// stale cancel, launch, and startup cleanup. `/cancel` is sent to the paired
+/// client's host + HTTPS port and identifies the client by `uniqueid`, so the
+/// lease is keyed by normalized host + HTTPS port + uniqueid: attempts for the
+/// same destination and identity serialize, while the same uniqueid against a
+/// different host/port does not block.
+///
+/// Residual: this lease is process-local and the protocol has no attempt or
+/// session token for `/cancel`; another process using the same paired identity
+/// and target can still have a successor session cancelled by startup cleanup.
 struct StartupLeaseGuard {
-    uniqueid: String,
+    key: StartupLeaseKey,
 }
 
 impl StartupLeaseGuard {
-    fn acquire(uniqueid: &str) -> Self {
+    fn acquire(key: StartupLeaseKey) -> Self {
+        Self::acquire_with(key, || {})
+    }
+
+    /// `on_wait` runs while the lease mutex is held, immediately before the
+    /// condvar wait on an occupied key (used by tests to observe the blocked
+    /// branch).
+    fn acquire_with(key: StartupLeaseKey, mut on_wait: impl FnMut()) -> Self {
         let (lock, wake) = startup_leases();
         let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
-        while active.contains(uniqueid) {
+        while active.contains(&key) {
+            on_wait();
             active = wake.wait(active).unwrap_or_else(|e| e.into_inner());
         }
-        active.insert(uniqueid.to_string());
-        Self {
-            uniqueid: uniqueid.to_string(),
-        }
+        active.insert(key.clone());
+        Self { key }
     }
 }
 
@@ -251,7 +304,7 @@ impl Drop for StartupLeaseGuard {
     fn drop(&mut self) {
         let (lock, wake) = startup_leases();
         let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
-        active.remove(&self.uniqueid);
+        active.remove(&self.key);
         wake.notify_all();
     }
 }
@@ -562,8 +615,11 @@ pub fn event_channel() -> (EventSender, EventReceiver) {
 }
 
 /// Network-side counters for a session (lock-free). Live snapshots read each
-/// field from a separate relaxed atomic without taking the receive-path lock,
-/// so values can be at most one in-flight datagram apart.
+/// field independently from a relaxed atomic without taking the receive-path
+/// lock, so live values are approximate, non-atomic samples with no fixed skew
+/// bound (for example `video_packets` and `video_bytes` are updated
+/// separately and can be mutually inconsistent). A final snapshot captured
+/// after workers join is frozen and unchanging.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub struct NetStats {
     pub video_packets: u64,
@@ -599,8 +655,11 @@ pub struct NetStatsHandle {
 
 impl NetStatsHandle {
     /// Snapshot the live cumulative counters and granted receive-buffer sizes.
-    /// Fields are separate relaxed atomics, so a snapshot can mix values at
-    /// most one in-flight datagram apart without locking the receive hot path.
+    /// Each field is loaded independently from a relaxed atomic without
+    /// locking the receive hot path, so a live snapshot is an approximate,
+    /// non-atomic sample with no fixed skew bound (e.g. `video_packets` and
+    /// `video_bytes` can disagree). After workers stop, the final captured
+    /// session sample is frozen.
     pub fn snapshot(&self) -> NetStats {
         use std::sync::atomic::Ordering::Relaxed;
         NetStats {
@@ -702,6 +761,7 @@ pub struct StreamSession {
     rcvbuf: (usize, usize),
     workers_stopped: bool,
     cancel_requested: bool,
+    shutdown_stats: Option<ShutdownNetStats>,
     _claim: SessionClaim,
 }
 
@@ -1024,10 +1084,17 @@ impl StreamSession {
         use std::time::Duration;
 
         let mut claim = SessionClaim::acquire(events.shared.clone())?;
-        // Hold the per-uniqueid startup lease across stale cancel, launch, and
-        // cleanup: cleanup cancel is uniqueid-only and must not race a later
-        // attempt for the same paired identity.
-        let lease = StartupLeaseGuard::acquire(client.unique_id());
+        // Hold the per-cancellation-target startup lease across stale cancel,
+        // launch, and cleanup: cleanup `/cancel` is sent to the client's host +
+        // HTTPS port and identifies it only by uniqueid, so another attempt to
+        // the same target must not race a successor session. Attempts for a
+        // different cancellation target do not block each other.
+        let (cancel_host, cancel_port) = client.cancel_target();
+        let lease = StartupLeaseGuard::acquire(StartupLeaseKey::new(
+            client.unique_id(),
+            cancel_host,
+            cancel_port,
+        ));
 
         // Clear any stale session first (e.g. a prior client that didn't tear
         // down cleanly) so launch doesn't 400 with "app already running". A
@@ -1170,6 +1237,7 @@ impl StreamSession {
             rcvbuf: (video_rcvbuf, audio_rcvbuf),
             workers_stopped: false,
             cancel_requested: false,
+            shutdown_stats: None,
             _claim: claim,
         })
     }
@@ -1201,37 +1269,42 @@ impl StreamSession {
         self.net_handle().snapshot()
     }
 
-    /// Stop the media/control workers and request local host-session
-    /// cancellation (best effort, bounded by one overall deadline), returning
-    /// the final cumulative local network counters captured after all workers
-    /// have joined and before cancellation begins. Cancellation errors/timeouts
-    /// do not confirm that the host stopped its session. Idempotent; dropping a
-    /// session also performs this shutdown.
-    pub fn shutdown(&mut self) -> ShutdownNetStats {
-        self.stop_workers();
+    /// Stop the media/control workers and capture the final cumulative local
+    /// network counters plus timestamp after all workers have joined and before
+    /// any host cancellation is requested. Idempotent: repeated calls return
+    /// the same cached sample and skip further teardown; the captured instant
+    /// remains the pre-cancel boundary. Split from `cancel_host` so a caller
+    /// can publish frozen final stats before requesting host cancellation.
+    pub fn stop_workers(&mut self) -> ShutdownNetStats {
+        if let Some(stats) = self.shutdown_stats {
+            return stats;
+        }
+        if !self.workers_stopped {
+            self.workers_stopped = true;
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+            let _ = self.control.tx.send(ControlCmd::Stop);
+            for t in self.threads.drain(..) {
+                let _ = t.join();
+            }
+            // Keep terminal suppression active through worker joins so an
+            // in-flight receive iteration drops/recycles media consistently;
+            // clear only once no receive worker can enqueue again.
+            self.terminal.clear_pending();
+        }
         let captured_at = std::time::Instant::now();
         let net = self.net_stats();
-        self.cancel_host();
-        ShutdownNetStats { net, captured_at }
+        let stats = ShutdownNetStats { net, captured_at };
+        self.shutdown_stats = Some(stats);
+        stats
     }
 
-    fn stop_workers(&mut self) {
-        if self.workers_stopped {
-            return;
-        }
-        self.workers_stopped = true;
-        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
-        let _ = self.control.tx.send(ControlCmd::Stop);
-        for t in self.threads.drain(..) {
-            let _ = t.join();
-        }
-        // Keep terminal suppression active through worker joins so an in-flight
-        // receive iteration drops/recycles media consistently; clear only once
-        // no receive worker can enqueue again.
-        self.terminal.clear_pending();
-    }
-
-    fn cancel_host(&mut self) {
+    /// Request host-session cancellation (best effort, bounded by one overall
+    /// deadline). Stops workers and captures final stats first if a caller has
+    /// not already done so, preserving the pre-cancel stats boundary.
+    /// Idempotent; errors/timeouts do not confirm that the host stopped its
+    /// session.
+    pub fn cancel_host(&mut self) {
+        let _ = self.stop_workers();
         if self.cancel_requested {
             return;
         }
@@ -1240,12 +1313,24 @@ impl StreamSession {
         // confirmed here.
         let _ = self.client.cancel_with_timeout(CANCEL_TIMEOUT);
     }
+
+    /// Stop the media/control workers and request local host-session
+    /// cancellation (best effort, bounded by one overall deadline), returning
+    /// the final cumulative local network counters captured after all workers
+    /// have joined and before cancellation begins. Cancellation errors/timeouts
+    /// do not confirm that the host stopped its session. Idempotent; repeated
+    /// calls return the cached sample and skip teardown/cancellation. Dropping a
+    /// session also performs this shutdown.
+    pub fn shutdown(&mut self) -> ShutdownNetStats {
+        let stats = self.stop_workers();
+        self.cancel_host();
+        stats
+    }
 }
 
 impl Drop for StreamSession {
     fn drop(&mut self) {
-        self.stop_workers();
-        self.cancel_host();
+        let _ = self.shutdown();
     }
 }
 
@@ -2021,21 +2106,29 @@ mod tests {
         drop(retry);
     }
 
+    fn lease_key(uniqueid: &str, host: &str, port: u16) -> StartupLeaseKey {
+        StartupLeaseKey::new(uniqueid, host, port)
+    }
+
     #[test]
     fn startup_lease_serializes_same_uniqueid() {
-        let id = "unit-test-startup-lease-id";
-        let first = StartupLeaseGuard::acquire(id);
+        let key = lease_key("unit-test-startup-lease-id", "192.0.2.10", 47984);
+        let first = StartupLeaseGuard::acquire(key.clone());
         let (started_tx, started_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
-            let _ = started_tx.send(());
-            let second = StartupLeaseGuard::acquire(id);
+            let mut started_tx = Some(started_tx);
+            let second = StartupLeaseGuard::acquire_with(key, || {
+                if let Some(tx) = started_tx.take() {
+                    let _ = tx.send(());
+                }
+            });
             let _ = ready_tx.send(());
             drop(second);
         });
         started_rx
             .recv_timeout(Duration::from_secs(2))
-            .expect("waiter started");
+            .expect("waiter reached occupied-key branch before condvar wait");
         assert!(
             ready_rx.try_recv().is_err(),
             "second lease must wait while first is held"
@@ -2045,6 +2138,116 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("second lease acquired after first released");
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn startup_lease_allows_same_uniqueid_for_different_cancel_targets() {
+        let first = StartupLeaseGuard::acquire(lease_key("same-id", "alpha.example", 47984));
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let other_host =
+                StartupLeaseGuard::acquire(lease_key("same-id", "beta.example", 47984));
+            drop(other_host);
+            let other_port =
+                StartupLeaseGuard::acquire(lease_key("same-id", "alpha.example", 48000));
+            let _ = ready_tx.send(());
+            drop(other_port);
+        });
+        let acquired = ready_rx.recv_timeout(Duration::from_secs(2)).is_ok();
+        drop(first);
+        waiter.join().unwrap();
+        assert!(
+            acquired,
+            "same uniqueid on a different host or HTTPS port must not block"
+        );
+    }
+
+    #[test]
+    fn startup_lease_normalizes_equivalent_cancel_targets() {
+        assert_eq!(
+            normalize_cancel_host("Example.COM."),
+            normalize_cancel_host("example.com")
+        );
+        assert_eq!(
+            normalize_cancel_host("0:0:0:0:0:0:0:1"),
+            normalize_cancel_host("::1")
+        );
+        let first = StartupLeaseGuard::acquire(lease_key("norm-id", "Example.COM.", 47984));
+        let (blocked_tx, blocked_rx) = mpsc::channel();
+        let (ready_tx, ready_rx) = mpsc::channel();
+        let waiter = std::thread::spawn(move || {
+            let mut blocked_tx = Some(blocked_tx);
+            let second =
+                StartupLeaseGuard::acquire_with(lease_key("norm-id", "example.com", 47984), || {
+                    if let Some(tx) = blocked_tx.take() {
+                        let _ = tx.send(());
+                    }
+                });
+            let _ = ready_tx.send(());
+            drop(second);
+        });
+        blocked_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("equivalent normalized target must hit the occupied key");
+        assert!(
+            ready_rx.try_recv().is_err(),
+            "second lease on the normalized target must wait"
+        );
+        drop(first);
+        ready_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("normalized target acquired after release");
+        waiter.join().unwrap();
+    }
+
+    fn session_for_shutdown_test() -> StreamSession {
+        let identity = crate::pairing::ClientIdentity::generate("starfire-shutdown-test").unwrap();
+        let https =
+            crate::https::HttpsClient::new(&identity.cert_pem, &identity.key_pem, None).unwrap();
+        // Port 0 fails connect immediately without touching a real host service.
+        let client = crate::launch::PairedClient::new(https, "127.0.0.1", 0, "shutdown-test");
+        let (cmd_tx, _cmd_rx) = mpsc::channel::<ControlCmd>();
+        let (events_tx, _events_rx) = event_channel();
+        let claim = SessionClaim::acquire(events_tx.shared.clone()).unwrap();
+        let counters = Arc::new(NetCounters::default());
+        counters.video_packets.store(7, Ordering::Relaxed);
+        counters.video_bytes.store(700, Ordering::Relaxed);
+        StreamSession {
+            client,
+            control: ControlHandle {
+                tx: cmd_tx,
+                rtt_us: Arc::new(std::sync::atomic::AtomicU32::new(0)),
+            },
+            stop: Arc::new(AtomicBool::new(false)),
+            threads: Vec::new(),
+            pool: Arc::new(Mutex::new(Vec::new())),
+            counters,
+            terminal: events_tx.shared.clone(),
+            rcvbuf: (0, 0),
+            workers_stopped: false,
+            cancel_requested: false,
+            shutdown_stats: None,
+            _claim: claim,
+        }
+    }
+
+    #[test]
+    fn shutdown_caches_first_final_stats_sample() {
+        let mut sess = session_for_shutdown_test();
+        let first = sess.shutdown();
+        let after_first = Instant::now();
+        std::thread::sleep(Duration::from_millis(2));
+        sess.counters.video_packets.store(99, Ordering::Relaxed);
+        let second = sess.shutdown();
+        assert_eq!(first.net.video_packets, 7);
+        assert_eq!(first.net.video_bytes, 700);
+        assert_eq!(second.net, first.net);
+        assert_eq!(
+            second.captured_at, first.captured_at,
+            "repeated shutdown returns the cached pre-cancel sample"
+        );
+        assert!(first.captured_at <= after_first);
+        assert!(sess.workers_stopped && sess.cancel_requested);
     }
 
     #[test]

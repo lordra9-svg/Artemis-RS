@@ -68,6 +68,13 @@ impl HttpsClient {
 
     /// Issue a one-shot `GET` over mTLS and read the full response. `timeout`
     /// is one overall deadline spanning connect, request write, and all reads.
+    ///
+    /// A final slice of the budget (see `request_write_reserve`) is reserved
+    /// for writing the request: connect and the TLS handshake run against an
+    /// earlier deadline so a slow handshake cannot consume the whole budget
+    /// before a shutdown `/cancel` request is written. Tradeoff: if connect or
+    /// the handshake does not finish before that earlier deadline the request is
+    /// not sent; all work remains bounded by the overall `timeout`.
     pub fn get(
         &self,
         host: &str,
@@ -80,9 +87,20 @@ impl HttpsClient {
         let conn = ClientConnection::new(self.config.clone(), server_name).map_err(tls_err)?;
 
         let deadline = Instant::now() + timeout;
-        let sock = crate::discovery::connect_until(host, port, deadline)?;
-        let sock = DeadlineStream { sock, deadline };
+        let handshake_deadline = deadline
+            .checked_sub(request_write_reserve(timeout))
+            .unwrap_or(deadline);
+        let sock = crate::discovery::connect_until(host, port, handshake_deadline)?;
+        let sock = DeadlineStream {
+            sock,
+            deadline: handshake_deadline,
+        };
         let mut tls = StreamOwned::new(conn, sock);
+        // Complete the TLS handshake under the earlier deadline, then give the
+        // remaining overall budget (at least the reserved slice) to the request
+        // write and response read.
+        tls.conn.complete_io(&mut tls.sock)?;
+        tls.sock.deadline = deadline;
 
         let request = format!(
             "GET {path} HTTP/1.1\r\nHost: {host}\r\nConnection: close\r\nUser-Agent: starfire\r\n\r\n"
@@ -93,6 +111,12 @@ impl HttpsClient {
         // is a normal end-of-response here, so keep whatever we read.
         read_http_response(&mut tls, true)
     }
+}
+
+/// Slice of the overall request budget reserved for writing the request after
+/// connect/TLS: at most 100 ms and at most a quarter of the timeout.
+fn request_write_reserve(timeout: Duration) -> Duration {
+    (timeout / 4).min(Duration::from_millis(100))
 }
 
 fn remaining_until(deadline: Instant, now: Instant) -> std::io::Result<Duration> {
@@ -245,6 +269,29 @@ mod tests {
     #[test]
     fn cert_pem_to_der_rejects_empty() {
         assert!(cert_pem_to_der(b"not a pem").is_err());
+    }
+
+    #[test]
+    fn request_write_reserve_leaves_a_bounded_write_slice() {
+        assert_eq!(
+            request_write_reserve(Duration::from_secs(2)),
+            Duration::from_millis(100)
+        );
+        assert_eq!(
+            request_write_reserve(Duration::from_millis(200)),
+            Duration::from_millis(50)
+        );
+        assert_eq!(request_write_reserve(Duration::ZERO), Duration::ZERO);
+        let timeout = Duration::from_secs(2);
+        let deadline = Instant::now() + timeout;
+        let handshake_deadline = deadline
+            .checked_sub(request_write_reserve(timeout))
+            .unwrap_or(deadline);
+        assert!(
+            handshake_deadline < deadline
+                && deadline.saturating_duration_since(handshake_deadline)
+                    >= Duration::from_millis(99)
+        );
     }
 
     #[test]

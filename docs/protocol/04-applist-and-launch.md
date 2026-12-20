@@ -87,6 +87,19 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
 
 - `GET .../cancel?...` to terminate the running session cleanly. Sent on quit and
   on unrecoverable error before teardown.
+- **Scope boundary:** `/cancel` identifies the client only by `uniqueid` and
+  destination host/HTTPS port; the protocol has no session or launch-attempt
+  token. Startup cleanup after a launch/start error therefore cannot be
+  distinguished from cancelling a successor session for the same paired identity.
+  `starfire-core` holds a process-local startup lease keyed by normalized host
+  (case-insensitive DNS name, canonical IP literal) + HTTPS port + `uniqueid` so
+  same-process attempts to the same cancellation target serialize across stale
+  cancel, launch, and cleanup; different hosts/ports or uniqueids do not block.
+- **Residual:** another process (or code outside that process-local lease) using
+  the same paired identity and host/HTTPS port can still have its successor
+  session stopped by failed-start cleanup. Fixing that needs a host/protocol
+  change (an attempt/session-scoped cancel); the best-effort launch-error cleanup
+  cancel remains.
 
 ## Output of this phase
 
