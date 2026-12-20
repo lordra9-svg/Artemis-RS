@@ -1519,12 +1519,14 @@ mod tests {
 
     #[test]
     fn audio_drop_final_publish_honors_reset_boundary() {
-        let audio = Arc::new(AtomicU64::new(3));
+        let audio = Arc::new(AtomicU64::new(0));
         let mut st = StatsState::new();
         st.set_live_audio(audio.clone());
-        assert_eq!(st.snapshot().audio_dropped, 3);
+        assert_eq!(st.snapshot().audio_dropped, 0);
 
-        // Drops happen before reset_stats, including after the last refresh.
+        audio.store(3, Ordering::Relaxed);
+        assert_eq!(st.snapshot().audio_dropped, 3);
+        // More drops happen before reset_stats, after the last refresh too.
         audio.store(5, Ordering::Relaxed);
         st.reset();
         assert_eq!(st.snapshot().audio_dropped, 0);
@@ -1547,9 +1549,10 @@ mod tests {
         assert!(st.live_audio.is_none());
 
         // Drops after the reset boundary are retained in the final report.
-        let audio = Arc::new(AtomicU64::new(3));
+        let audio = Arc::new(AtomicU64::new(0));
         let mut st = StatsState::new();
         st.set_live_audio(audio.clone());
+        audio.store(3, Ordering::Relaxed);
         audio.store(5, Ordering::Relaxed);
         st.reset();
         audio.store(7, Ordering::Relaxed);
