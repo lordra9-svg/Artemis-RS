@@ -147,15 +147,22 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   paired identity; serialize same-target attempts. Managed `StreamSession`
   start uses the same classification for startup cleanup (guard armed across
   launch, disarmed only on `Rejected` or success).
-- **Teardown cancel retry after pre-write non-send:** `StreamSession` teardown
-  uses a phase-aware `/cancel`. A definite pre-write non-send
-  (connect/TLS/handshake failure before the request write) is not recorded as
-  an attempted cancellation and leaves ownership current, so a later
-  `shutdown`/`Drop` can retry; any post-write or ambiguous failure is recorded
-  and releases ownership so repeated teardown does not send duplicate cancels.
-  `RequestFailure` marks request-write failures as possibly sent, so only
-  failures before the write are retryable; a final `Drop` that hits a pre-write
-  failure has no later retry.
+- **Teardown cancel single attempt and non-send reporting:** `StreamSession`
+  teardown uses a phase-aware `/cancel` and makes at most one cancel attempt per
+  session across later `shutdown`/`Drop` calls. A definite pre-write non-send
+  (connect/TLS/handshake failure before the request write) is **not** retried:
+  local owner generations only see same-process replacements, so a deferred
+  retry could cancel a successor session started by another authorized caller
+  for the same pairing. Instead teardown records the final decision, releases
+  ownership so it cannot disturb a later local replacement, and reports the
+  outcome as `ShutdownCancelStatus::NotSent` in the returned/cached
+  `ShutdownNetStats` (and `ClientStats::host_cancel_status`). Any post-write or
+  ambiguous failure reports `Attempted` and also releases ownership; repeated
+  teardown reports `NotAttempted` without sending a duplicate cancel. The
+  pre-cancel `shutdown_with` callback sample always reports `NotAttempted`
+  because cancellation runs after the callback. A bounded startup-lease wait
+  timeout performs no cancel attempt, leaves ownership current, and still
+  allows a later first attempt (at most one attempt total).
 - **RTSP shared-budget rollback cliff:** after a confirmed `/launch`, startup
   cleanup also runs when the RTSP handshake fails. The handshake uses one shared
   10 s deadline across all seven requests (see

@@ -258,9 +258,12 @@ impl PairedClient {
 
     /// Phase-aware teardown `/cancel`: like [`cancel_with_timeout`](Self::cancel_with_timeout),
     /// but preserves whether the request was (or may have been) written so
-    /// teardown retry decisions do not treat a definite pre-write non-send as
-    /// an attempted cancellation. Non-200 responses are post-write and stay
-    /// marked as written.
+    /// teardown reports a definite pre-write non-send distinctly from an
+    /// attempted cancellation (`ShutdownCancelStatus::NotSent` vs
+    /// `Attempted`). Teardown still makes at most one attempt: a non-send is
+    /// not automatically retried across later shutdown/Drop because a later
+    /// uniqueid-only cancel could stop a successor session. Non-200 responses
+    /// are post-write and stay marked as written.
     pub(crate) fn cancel_with_timeout_phase(
         &self,
         timeout: Duration,

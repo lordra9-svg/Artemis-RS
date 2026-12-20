@@ -208,6 +208,11 @@ pub struct ClientStats {
     pub net: NetStats,
     /// Control-channel round-trip time.
     pub rtt: Duration,
+    /// Outcome of the best-effort teardown `/cancel` once the session has shut
+    /// down. Before shutdown this is `NotAttempted`; after teardown it reports
+    /// whether a cancel request was attempted, failed definitely before the
+    /// request write (`NotSent`), or was not sent.
+    pub host_cancel_status: session::ShutdownCancelStatus,
     /// Raw audio datagrams dropped because the embedder was not reading them.
     pub audio_dropped: u64,
     /// First packet of a frame → frame decodable (network + pacing spread).
@@ -342,6 +347,8 @@ struct StatsState {
     rtt: Duration,
     /// Cumulative audio drops reported by the pipeline.
     audio_dropped: u64,
+    /// Outcome of teardown cancellation, populated after shutdown returns.
+    host_cancel_status: session::ShutdownCancelStatus,
     /// Audio-drop baseline captured at the last reset/start boundary.
     audio_dropped_base: u64,
     /// Live cumulative audio-drop counter for capturing that boundary.
@@ -382,6 +389,7 @@ impl StatsState {
             live_net: None,
             rtt: Duration::ZERO,
             audio_dropped: 0,
+            host_cancel_status: session::ShutdownCancelStatus::NotAttempted,
             audio_dropped_base: 0,
             live_audio: None,
             receive: LatencySeries::new(),
@@ -599,6 +607,7 @@ impl StatsState {
                 audio_rcvbuf: n.audio_rcvbuf,
             },
             rtt: self.rtt,
+            host_cancel_status: self.host_cancel_status,
             audio_dropped: self.audio_dropped.saturating_sub(self.audio_dropped_base),
             receive: self.receive.summary(),
             queue: self.queue.summary(),
@@ -1168,7 +1177,7 @@ impl Pipeline {
         // cannot be replaced between teardown and /cancel. Stats stop at
         // worker-stop time even while /cancel is pending. The Stopped
         // notification is sent after this teardown finishes.
-        let _ = sess.shutdown_with(|final_stats| {
+        let shutdown_stats = sess.shutdown_with(|final_stats| {
             if let Ok(mut st) = self.stats.lock() {
                 st.publish_final(
                     final_stats,
@@ -1177,6 +1186,9 @@ impl Pipeline {
                 );
             }
         });
+        if let Ok(mut st) = self.stats.lock() {
+            st.host_cancel_status = shutdown_stats.cancel_status;
+        }
         outcome
     }
 
@@ -1459,6 +1471,7 @@ mod tests {
                     ..NetStats::default()
                 },
                 captured_at,
+                cancel_status: session::ShutdownCancelStatus::NotAttempted,
             },
             ReassemblyStats::default(),
             0,
@@ -1647,6 +1660,7 @@ mod tests {
             session::ShutdownNetStats {
                 net: NetStats::default(),
                 captured_at: net_started,
+                cancel_status: session::ShutdownCancelStatus::NotAttempted,
             },
             ReassemblyStats {
                 packets: 21,
@@ -1706,6 +1720,7 @@ mod tests {
                     ..NetStats::default()
                 },
                 captured_at,
+                cancel_status: session::ShutdownCancelStatus::NotAttempted,
             },
             ReassemblyStats {
                 frames_lost: 7,
@@ -1754,6 +1769,7 @@ mod tests {
             session::ShutdownNetStats {
                 net: NetStats::default(),
                 captured_at: net_started,
+                cancel_status: session::ShutdownCancelStatus::NotAttempted,
             },
             ReassemblyStats::default(),
             5,
@@ -1779,6 +1795,7 @@ mod tests {
             session::ShutdownNetStats {
                 net: NetStats::default(),
                 captured_at: net_started,
+                cancel_status: session::ShutdownCancelStatus::NotAttempted,
             },
             ReassemblyStats::default(),
             7,
@@ -1800,6 +1817,25 @@ mod tests {
         assert!(
             snap.mbps() > old_from_elapsed * 3.0,
             "Mbps must use the network window ({expected}), not decoder elapsed ({old_from_elapsed})"
+        );
+    }
+
+    #[test]
+    fn snapshot_surfaces_host_cancel_status_and_reset_clears_it() {
+        let mut st = StatsState::new();
+        assert_eq!(
+            st.snapshot().host_cancel_status,
+            session::ShutdownCancelStatus::NotAttempted
+        );
+        st.host_cancel_status = session::ShutdownCancelStatus::NotSent;
+        assert_eq!(
+            st.snapshot().host_cancel_status,
+            session::ShutdownCancelStatus::NotSent
+        );
+        st.reset();
+        assert_eq!(
+            st.snapshot().host_cancel_status,
+            session::ShutdownCancelStatus::NotAttempted
         );
     }
 
