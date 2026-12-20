@@ -295,7 +295,7 @@ impl<'a> StartupCancel<'a> {
 impl Drop for StartupCancel<'_> {
     fn drop(&mut self) {
         if self.should_cancel() {
-            let _ = self.client.cancel_with_timeout(CANCEL_TIMEOUT);
+            let _ = self.client.cancel_startup_with_timeout(CANCEL_TIMEOUT);
         }
     }
 }
@@ -307,6 +307,31 @@ impl Drop for StartupCancel<'_> {
 /// skip the stale cancel so this start cannot cancel an incumbent live session.
 fn startup_may_clear_stale_session(key: &StartupLeaseKey, owner_before_wait: Option<u64>) -> bool {
     owner_before_wait.is_none() && SessionOwner::current_generation(key).is_none()
+}
+
+/// Stable marker embedded in managed [`StreamSession::start`] errors when
+/// `/launch` was unconfirmed (the host may have committed a session) but startup
+/// rollback `/cancel` was skipped because an incumbent local owner was
+/// registered. Prefer [`is_unconfirmed_launch_rollback_skipped`] over parsing
+/// error text.
+pub const UNCONFIRMED_LAUNCH_ROLLBACK_SKIPPED_MARKER: &str =
+    "unconfirmed host launch; rollback cancel skipped due to incumbent local owner";
+
+/// Whether a managed [`StreamSession::start`] error reports an unconfirmed
+/// launch whose rollback `/cancel` was skipped to protect an incumbent local
+/// owner. The host may have committed a new session; inspect/reconcile host
+/// state (`/serverinfo` current game or `/resume`) before retrying.
+pub fn is_unconfirmed_launch_rollback_skipped(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::Protocol(message) if message.contains(UNCONFIRMED_LAUNCH_ROLLBACK_SKIPPED_MARKER)
+    )
+}
+
+fn with_unconfirmed_rollback_skipped_context(error: crate::Error) -> crate::Error {
+    crate::Error::Protocol(format!(
+        "{error}; {UNCONFIRMED_LAUNCH_ROLLBACK_SKIPPED_MARKER}; reconcile host session state (/serverinfo current game or /resume) before retrying"
+    ))
 }
 
 /// Send the initial stale-session `/cancel` before launch at most once and
@@ -1363,6 +1388,12 @@ impl StreamSession {
     /// never waits for media capacity. Each event channel can back one started
     /// session for its lifetime; use a fresh [`event_channel`] for each session
     /// (early start failures before a session exists release the claim).
+    ///
+    /// If `/launch` is unconfirmed while a local incumbent owner is registered,
+    /// rollback `/cancel` is skipped to protect the incumbent and the returned
+    /// error is marked for [`is_unconfirmed_launch_rollback_skipped`]; callers
+    /// must reconcile host session state (`/serverinfo` current game or
+    /// `/resume`) before retrying.
     pub fn start(
         client: crate::launch::PairedClient,
         host: &str,
@@ -1427,6 +1458,14 @@ impl StreamSession {
                 let err = with_stale_cancel_context(failure.into_error(), &stale_cancel);
                 if rejected {
                     startup_cancel.disarm();
+                    return Err(err);
+                }
+                if !startup_cancel.should_cancel() {
+                    // Unconfirmed launch behind an incumbent: rollback was
+                    // intentionally skipped to protect the incumbent, so mark
+                    // the error for reconciliation instead of returning a plain
+                    // launch failure.
+                    return Err(with_unconfirmed_rollback_skipped_context(err));
                 }
                 return Err(err);
             }
@@ -2836,6 +2875,23 @@ mod tests {
         );
         fresh.disarm();
         assert!(!fresh.should_cancel());
+    }
+
+    #[test]
+    fn unconfirmed_rollback_skipped_error_is_marked_for_reconciliation() {
+        let base = crate::Error::Protocol("launch: timed out".into());
+        let stale_failed = Err(crate::Error::Protocol("stale cancel failed".into()));
+        let with_stale = with_stale_cancel_context(base, &stale_failed);
+        let marked = with_unconfirmed_rollback_skipped_context(with_stale);
+        assert!(is_unconfirmed_launch_rollback_skipped(&marked));
+        let text = marked.to_string();
+        assert!(text.contains("timed out"));
+        assert!(text.contains("stale cancel failed"));
+        assert!(text.contains(UNCONFIRMED_LAUNCH_ROLLBACK_SKIPPED_MARKER));
+        assert!(text.contains("/serverinfo") && text.contains("/resume"));
+
+        let refusal = crate::Error::Protocol("launch failed: status 400".into());
+        assert!(!is_unconfirmed_launch_rollback_skipped(&refusal));
     }
 
     #[test]

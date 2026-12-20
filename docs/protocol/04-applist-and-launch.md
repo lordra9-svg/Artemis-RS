@@ -185,14 +185,21 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   incumbent owner remains registered: the host accepted a fresh launch, the old
   local owner may be stale, and leaving the new host session running would
   orphan it. A fresh start with no incumbent owner keeps the single cleanup
-  rollback behavior.
-- **Teardown-cancel resolver isolation:** teardown `/cancel` hostname
-  resolution uses a separate bounded resolver admission pool from probes,
-  startup, and unrelated targets, so stuck shared lookups cannot consume every
-  admission slot and starve a healthy teardown cancel. The teardown pool is
-  itself bounded (with the shared pool, total detached resolver workers remain
-  capped); direct IP literals still bypass resolution and admission entirely,
-  and the request's overall deadline and request-write reserve are unchanged.
+  rollback behavior. When `/launch` is unconfirmed and rollback was skipped due
+  to that incumbent guard, `StreamSession::start` returns an error carrying
+  `session::UNCONFIRMED_LAUNCH_ROLLBACK_SKIPPED_MARKER`, detectable with
+  `session::is_unconfirmed_launch_rollback_skipped`; the caller must reconcile
+  host state (`/serverinfo` current game or `/resume`) before retrying because
+  the host may have committed a new session.
+- **Cancel resolver pool isolation:** hostname resolution for established
+  session teardown `/cancel`, startup/rollback cleanup `/cancel`, and direct
+  timed `/cancel` each uses its own bounded resolver admission pool, separate
+  from shared probes/startup lookups and from each other, so stuck lookups from
+  one class cannot consume every admission slot and starve a healthy
+  established teardown (or another cancel class). Each pool is itself bounded
+  (with the shared pool, total detached resolver workers remain capped); direct
+  IP literals still bypass resolution and admission entirely, and the request's
+  overall deadline and request-write reserve are unchanged.
 - **RTSP shared-budget rollback cliff:** after a confirmed `/launch`, startup
   cleanup also runs when the RTSP handshake fails. The handshake uses one shared
   10 s deadline across all seven requests (see

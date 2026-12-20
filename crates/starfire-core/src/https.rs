@@ -127,9 +127,9 @@ impl HttpsClient {
     /// Like [`get`](Self::get), but preserves whether the failure happened
     /// before or after the request write began so callers can tell a definite
     /// non-send (connect/TLS/handshake failure) from an ambiguous outcome.
-    /// `resolver` selects the bounded resolver admission pool; teardown
-    /// `/cancel` passes `ResolverAdmission::TeardownCancel` so unrelated shared
-    /// lookups cannot starve it.
+    /// `resolver` selects the bounded resolver admission pool; established
+    /// teardown, startup/rollback cleanup, and direct timed cancels each pass
+    /// their own cancel pool so unrelated lookups cannot starve them.
     ///
     /// Tradeoff / residual: every phase shares this one deadline, and only a
     /// small slice is reserved from connect/TLS for the request write. If

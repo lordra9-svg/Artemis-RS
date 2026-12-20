@@ -91,7 +91,10 @@ pub struct Session {
 ///   identifies only this paired `uniqueid`, not the failed attempt, so it can
 ///   stop a successor session for the same paired identity; serialize
 ///   same-target attempts and clean up deliberately rather than blindly
-///   relaunching.
+///   relaunching. Managed `StreamSession::start` marks an `Unconfirmed` failure
+///   whose rollback was skipped for an incumbent owner so callers can detect it
+///   with `session::is_unconfirmed_launch_rollback_skipped` and reconcile host
+///   state.
 #[derive(Debug)]
 pub enum LaunchFailure {
     /// The host explicitly rejected the launch (non-200 protocol
@@ -255,36 +258,51 @@ impl PairedClient {
     }
 
     /// `/cancel` with one overall deadline covering connect, TLS handshake,
-    /// request write, and response read — for teardown, where a host that has
-    /// gone away must not hold the caller. An error means cancellation was not
-    /// confirmed (the host may still have the session).
+    /// request write, and response read — for direct timed cancellation, where
+    /// a host that has gone away must not hold the caller. An error means
+    /// cancellation was not confirmed (the host may still have the session).
+    /// Hostname resolution uses the isolated direct-cancel admission pool so
+    /// established teardown, startup rollback, and shared lifecycle lookups do
+    /// not share its bounded slots.
     pub fn cancel_with_timeout(&self, timeout: Duration) -> crate::Result<()> {
-        self.cancel_with_timeout_phase(timeout)
+        self.cancel_with_timeout_phase_for(timeout, ResolverAdmission::DirectCancel)
             .map_err(RequestFailure::into_error)
     }
 
-    /// Phase-aware teardown `/cancel`: like [`cancel_with_timeout`](Self::cancel_with_timeout),
-    /// but preserves whether the request was (or may have been) written so
-    /// teardown reports a definite pre-write non-send distinctly from an
-    /// attempted cancellation (`ShutdownCancelStatus::NotSent` vs
-    /// `Attempted`). Teardown still makes at most one attempt: a non-send is
-    /// not automatically retried across later shutdown/Drop because a later
-    /// uniqueid-only cancel could stop a successor session. Hostname
-    /// resolution uses the isolated teardown-cancel admission pool so unrelated
-    /// shared lookups cannot starve it. Non-200 responses are post-write and
-    /// stay marked as written.
+    /// Startup/rollback cleanup `/cancel` with its own isolated resolver
+    /// admission pool, separate from established teardown and direct cancels.
+    pub(crate) fn cancel_startup_with_timeout(&self, timeout: Duration) -> crate::Result<()> {
+        self.cancel_with_timeout_phase_for(timeout, ResolverAdmission::StartupCancel)
+            .map_err(RequestFailure::into_error)
+    }
+
+    /// Phase-aware established-teardown `/cancel`: like
+    /// [`cancel_with_timeout`](Self::cancel_with_timeout), but preserves whether
+    /// the request was (or may have been) written so teardown reports a definite
+    /// pre-write non-send distinctly from an attempted cancellation
+    /// (`ShutdownCancelStatus::NotSent` vs `Attempted`). Teardown still makes
+    /// at most one attempt: a non-send is not automatically retried across later
+    /// shutdown/Drop because a later uniqueid-only cancel could stop a successor
+    /// session. Hostname resolution uses the isolated
+    /// established-teardown-cancel admission pool so shared/startup/rollback/
+    /// direct-cancel lookups cannot starve a healthy established teardown.
+    /// Non-200 responses are post-write and stay marked as written.
     pub(crate) fn cancel_with_timeout_phase(
         &self,
         timeout: Duration,
     ) -> std::result::Result<(), RequestFailure> {
+        self.cancel_with_timeout_phase_for(timeout, ResolverAdmission::EstablishedTeardownCancel)
+    }
+
+    fn cancel_with_timeout_phase_for(
+        &self,
+        timeout: Duration,
+        admission: ResolverAdmission,
+    ) -> std::result::Result<(), RequestFailure> {
         let path = format!("/cancel?uniqueid={}", self.uniqueid);
-        let resp = self.https.get_with_phase(
-            &self.host,
-            self.https_port,
-            &path,
-            timeout,
-            ResolverAdmission::TeardownCancel,
-        )?;
+        let resp =
+            self.https
+                .get_with_phase(&self.host, self.https_port, &path, timeout, admission)?;
         if resp.status != 200 {
             return Err(RequestFailure::possibly_sent(crate::Error::Protocol(
                 format!("{path}: HTTP {}", resp.status),

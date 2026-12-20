@@ -95,7 +95,10 @@ response reads for every request spend from that same deadline.
   error, arrange host-session cancel/recovery itself: `/launch` may already
   have created/armed a host session, and a direct `RtspClient` has no automatic
   rollback. The managed `StreamSession` path performs the confirmed-launch
-  cleanup described above.
+  cleanup described above; if an unconfirmed launch skips rollback because an
+  incumbent local owner is registered, `StreamSession::start` returns an error
+  marked for `session::is_unconfirmed_launch_rollback_skipped` so callers know
+  to reconcile host state.
 
 ## Goal
 
