@@ -207,14 +207,15 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   reconcile host state and retry. Successful rollback and Rejected paths with no
   such history preserve the original error without these markers.
 - **Resolver pool isolation (attachment + cancels):** hostname resolution for
-  managed startup attachment (RTSP connect and startup endpoint resolution),
-  direct paired-client ordinary HTTP (`launch`/`serverinfo`/`applist`/`resume`/
+  managed startup pre-launch (stale-session `/cancel` and `/launch`) and
+  attachment (RTSP connect and startup endpoint resolution), direct
+  paired-client ordinary HTTP (`launch`/`serverinfo`/`applist`/`resume`/
   `cancel`), standalone public `RtspClient` connections, established session
   teardown `/cancel`, startup/rollback cleanup `/cancel`, and direct timed
   `/cancel` each uses its own bounded resolver admission pool, separate from
   shared probes/lookups and from each other, so stuck shared or unrelated
-  lookups cannot starve a direct paired workflow, attachment after a confirmed
-  launch, or a healthy established teardown. Each pool is itself bounded (with
+  lookups cannot starve a direct paired workflow, managed pre-launch/attachment
+  after a confirmed launch, or a healthy established teardown. Each pool is itself bounded (with
   the shared pool, total detached resolver workers remain capped); direct IP
   literals still bypass resolution and admission entirely, and the request's
   overall deadline and request-write reserve are unchanged.

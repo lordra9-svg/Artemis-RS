@@ -770,7 +770,7 @@ fn run_headless(cfg: StarfireConfig) {
             break;
         }
     }
-    client.stop(); // tells the host to end the session before we exit
+    let _ = client.stop(); // tells the host to end the session before we exit
 }
 
 // The process-wide allocator (crates/starfire-alloc). Declared here, in the
@@ -874,7 +874,7 @@ fn main() {
 
     // Tear the session down properly so the host stops streaming.
     if let Some(client) = app.client.take() {
-        client.stop();
+        let _ = client.stop();
     }
 }
 

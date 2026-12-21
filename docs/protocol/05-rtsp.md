@@ -66,9 +66,10 @@ allowance per request (`STARTUP_RTSP_TIMEOUT`, enforced by
 `RtspClient::handshake` / `DeadlineStream`). Connect, request write, and the
 response reads for every request spend from that same deadline. Managed
 `StreamSession` startup resolves RTSP connections and post-handshake endpoints
-through the isolated bounded startup-attachment resolver admission pool, so
-stuck shared discovery/probe lookups or standalone public `RtspClient` lookups
-cannot fail a healthy confirmed launch's attachment; public standalone
+through the isolated bounded startup-attachment resolver admission pool (the
+same pool covers managed pre-launch stale cancel and `/launch`), so stuck
+shared discovery/probe lookups or standalone public `RtspClient` lookups cannot
+fail a healthy confirmed launch's attachment; public standalone
 `RtspClient::new` uses its own isolated bounded direct-RTSP resolver pool.
 
 - **Why shared:** a host that slows each valid reply but stays under the old

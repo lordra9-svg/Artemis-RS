@@ -382,6 +382,19 @@ fn stale_cleanup_skipped_after_abandoned(
     owner_before_wait.is_some() && SessionOwner::current_generation(key).is_none()
 }
 
+/// Re-evaluate the stale-cleanup abandonment disposition on launch failure:
+/// an incumbent present at lease acquisition that disappears while the launch is
+/// in flight also means stale cleanup was skipped and the host may still be
+/// running an old session.
+fn stale_cleanup_abandoned_on_failure(
+    key: &StartupLeaseKey,
+    stale_cleanup_skipped: bool,
+    abandoned_at_acquire: bool,
+) -> bool {
+    abandoned_at_acquire
+        || (stale_cleanup_skipped && SessionOwner::current_generation(key).is_none())
+}
+
 /// Stable marker embedded in managed [`StreamSession::start`] errors when a
 /// startup rollback `/cancel` was attempted but not confirmed. The host session
 /// may still be running; callers should reconcile host state before retrying.
@@ -445,9 +458,10 @@ fn finish_unconfirmed_launch_failure(
 /// Connectivity recovery cannot distinguish the stale session from a new one,
 /// so the retry would be unsafe even though this call keeps the paired client's
 /// normal request deadline (cleanup/shutdown cancellation still uses
-/// `CANCEL_TIMEOUT`).
+/// `CANCEL_TIMEOUT`). Managed startup uses the isolated startup-attachment
+/// resolver pool so public paired-client lookups cannot starve pre-launch.
 fn clear_stale_session(client: &crate::launch::PairedClient) -> crate::Result<()> {
-    client.cancel()
+    client.cancel_with_admission(crate::discovery::ResolverAdmission::StartupAttachment)
 }
 
 /// Preserve the launch error and, when the initial stale-session cancel could
@@ -1537,8 +1551,17 @@ impl StreamSession {
         // the lease).
         let owner_before_wait = SessionOwner::current_generation(&cancel_key);
         let lease = StartupLeaseGuard::acquire(cancel_key.clone())?;
+        // Keep the abandoned-incumbent marker tied to acquisition time: an
+        // owner that existed before/during the wait is gone now.
         let stale_cleanup_abandoned =
             stale_cleanup_skipped_after_abandoned(&cancel_key, owner_before_wait);
+        // Also gate rollback on an owner first observed after waiting for the
+        // lease, even if it releases before the launch failure is handled.
+        let owner_before_wait =
+            owner_before_wait.or_else(|| SessionOwner::current_generation(&cancel_key));
+        let may_clear_stale_session =
+            startup_may_clear_stale_session(&cancel_key, owner_before_wait);
+        let stale_cleanup_skipped = !may_clear_stale_session;
 
         // Clear any stale session first (e.g. a prior client that didn't tear
         // down cleanly) so launch doesn't 400 with "app already running". A
@@ -1551,7 +1574,7 @@ impl StreamSession {
         // successor launched by an outside caller once connectivity returns.
         // Keep any failure so a later launch error reports both instead of
         // hiding why the stale session was not cleared.
-        let stale_cancel = if startup_may_clear_stale_session(&cancel_key, owner_before_wait) {
+        let stale_cancel = if may_clear_stale_session {
             clear_stale_session(&client)
         } else {
             Ok(())
@@ -1563,7 +1586,11 @@ impl StreamSession {
         // to cancel best-effort while still holding the lease. The original
         // launch/start error wins (with stale-cancel context when needed).
         let mut startup_cancel = StartupCancel::new(&client, &cancel_key, owner_before_wait);
-        let session = match client.launch_attempt(app_id, launch) {
+        let session = match client.launch_attempt_with_admission(
+            app_id,
+            launch,
+            crate::discovery::ResolverAdmission::StartupAttachment,
+        ) {
             Ok(session) => {
                 // A confirmed launch may have created/replaced the host session
                 // even while a stale local incumbent owner is still registered;
@@ -1574,7 +1601,11 @@ impl StreamSession {
             Err(failure) => {
                 let rejected = matches!(&failure, LaunchFailure::Rejected(_));
                 let err = with_stale_cancel_context(failure.into_error(), &stale_cancel);
-                let err = if stale_cleanup_abandoned {
+                let err = if stale_cleanup_abandoned_on_failure(
+                    &cancel_key,
+                    stale_cleanup_skipped,
+                    stale_cleanup_abandoned,
+                ) {
                     with_stale_cleanup_skipped_after_abandoned_context(err)
                 } else {
                     err
@@ -3065,23 +3096,27 @@ mod tests {
             "unconfirmed-skip-race-client",
         );
         // This start saw no owner when it began waiting, but an earlier start
-        // registers an owner before this start handles an unconfirmed failure.
-        let mut guard = StartupCancel::new(&client, &key, None);
+        // registers an owner before this start checks after lease acquisition.
+        let owner_before_wait = SessionOwner::current_generation(&key);
+        assert!(owner_before_wait.is_none());
         let incumbent = SessionOwner::register(key.clone());
-        assert!(!guard.should_cancel());
+        let owner_before_wait =
+            owner_before_wait.or_else(|| SessionOwner::current_generation(&key));
+        assert!(owner_before_wait.is_some());
+        let mut guard = StartupCancel::new(&client, &key, owner_before_wait);
+        // Incumbent teardown removes the generation before failure handling and Drop.
+        drop(incumbent);
+        assert!(SessionOwner::current_generation(&key).is_none());
+        assert!(
+            !guard.should_cancel(),
+            "owner observed after waiting must still gate rollback after release"
+        );
         let base = crate::Error::Protocol("launch: timed out".into());
         let marked = finish_unconfirmed_launch_failure(&mut guard, base);
         assert!(is_unconfirmed_launch_rollback_skipped(&marked));
         assert!(
             !guard.should_cancel(),
             "skip path must disarm the guard so Drop cannot re-check later"
-        );
-        // Incumbent teardown removes the generation before guard Drop.
-        drop(incumbent);
-        assert!(SessionOwner::current_generation(&key).is_none());
-        assert!(
-            !guard.should_cancel(),
-            "late owner removal must not turn the skip disposition into a Drop cancel"
         );
         assert!(guard.rollback_now().is_none());
         drop(guard);
@@ -3118,6 +3153,32 @@ mod tests {
             &crate::Error::Protocol("launch rejected".into())
         ));
         assert!(!stale_cleanup_skipped_after_abandoned(&key, None));
+    }
+
+    #[test]
+    fn stale_cleanup_skip_is_reevaluated_when_incumbent_abandons_during_launch() {
+        let key = lease_key("launch-abandoned-incumbent-id", "127.0.0.106", 0);
+        let incumbent = SessionOwner::register(key.clone());
+        let owner_before_wait = SessionOwner::current_generation(&key);
+        assert!(owner_before_wait.is_some());
+        let stale_cleanup_skipped = !startup_may_clear_stale_session(&key, owner_before_wait);
+        assert!(stale_cleanup_skipped);
+        let abandoned_at_acquire = stale_cleanup_skipped_after_abandoned(&key, owner_before_wait);
+        assert!(!abandoned_at_acquire);
+        assert!(
+            !stale_cleanup_abandoned_on_failure(&key, stale_cleanup_skipped, abandoned_at_acquire),
+            "live incumbent must not set the abandoned marker"
+        );
+        drop(incumbent);
+        assert!(SessionOwner::current_generation(&key).is_none());
+        assert!(
+            stale_cleanup_abandoned_on_failure(&key, stale_cleanup_skipped, abandoned_at_acquire),
+            "incumbent disappearing during launch must set the abandoned marker"
+        );
+        let rejected = with_stale_cleanup_skipped_after_abandoned_context(crate::Error::Protocol(
+            "launch failed: status 400".into(),
+        ));
+        assert!(is_stale_cleanup_skipped_after_abandoned(&rejected));
     }
 
     #[test]

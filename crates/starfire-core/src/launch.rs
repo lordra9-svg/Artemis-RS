@@ -230,24 +230,32 @@ impl PairedClient {
     /// Direct callers using this method do not get the managed `StreamSession`
     /// cleanup guard: follow the recovery guidance on [`LaunchFailure`] (in
     /// particular, an [`Unconfirmed`](LaunchFailure::Unconfirmed) error is not
-    /// proof that relaunching is safe).
+    /// proof that relaunching is safe). Public calls use the isolated
+    /// direct-paired resolver pool.
     pub fn launch_attempt(
         &self,
         app_id: &str,
         config: &LaunchConfig,
+    ) -> std::result::Result<Session, LaunchFailure> {
+        self.launch_attempt_with_admission(app_id, config, ResolverAdmission::DirectPaired)
+    }
+
+    /// Like [`launch_attempt`](Self::launch_attempt), but selects the bounded
+    /// resolver admission pool. Managed `StreamSession` startup passes the
+    /// isolated startup-attachment pool so public direct-paired lookups cannot
+    /// block pre-launch.
+    pub(crate) fn launch_attempt_with_admission(
+        &self,
+        app_id: &str,
+        config: &LaunchConfig,
+        resolver: ResolverAdmission,
     ) -> std::result::Result<Session, LaunchFailure> {
         let rikey: [u8; 16] = random_bytes().map_err(LaunchFailure::Rejected)?;
         let rikey_id = i32::from_le_bytes(random_bytes::<4>().map_err(LaunchFailure::Rejected)?);
         let path = launch_query("/launch", &self.uniqueid, app_id, config, &rikey, rikey_id);
         let resp = self
             .https
-            .get_with_phase(
-                &self.host,
-                self.https_port,
-                &path,
-                self.timeout,
-                ResolverAdmission::DirectPaired,
-            )
+            .get_with_phase(&self.host, self.https_port, &path, self.timeout, resolver)
             .map_err(launch_transport_failure)?;
         if resp.status != 200 {
             return Err(launch_http_failure(&path, resp.status));
@@ -267,10 +275,27 @@ impl PairedClient {
 
     /// `/cancel` — terminate the running session. Both the HTTP status and the
     /// response XML `status_code` are checked: Sunshine can return HTTP 200 with
-    /// `status_code=401` for an untrusted client.
+    /// `status_code=401` for an untrusted client. Public calls use the isolated
+    /// direct-paired resolver pool.
     pub fn cancel(&self) -> crate::Result<()> {
+        self.cancel_with_admission(ResolverAdmission::DirectPaired)
+    }
+
+    /// `/cancel` with an explicit bounded resolver admission pool. Managed
+    /// startup stale-session cleanup uses `StartupAttachment` so public
+    /// direct-paired lookups cannot block pre-launch.
+    pub(crate) fn cancel_with_admission(&self, resolver: ResolverAdmission) -> crate::Result<()> {
         let path = format!("/cancel?uniqueid={}", self.uniqueid);
-        let resp = self.get(&path)?;
+        let resp = self
+            .https
+            .get_with_phase(&self.host, self.https_port, &path, self.timeout, resolver)
+            .map_err(RequestFailure::into_error)?;
+        if resp.status != 200 {
+            return Err(crate::Error::Protocol(format!(
+                "{path}: HTTP {}",
+                resp.status
+            )));
+        }
         parse_cancel_response(&path, &resp.body)
     }
 

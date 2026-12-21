@@ -859,13 +859,16 @@ impl Client {
     }
 
     /// End the session and wait for the pipeline to finish tearing down (which
-    /// tells the host to stop the stream). Dropping the client also ends the
-    /// session, but without waiting.
-    pub fn stop(mut self) {
+    /// tells the host to stop the stream), then return the final stats snapshot.
+    /// The returned `ClientStats` includes the frozen counters and the final
+    /// `host_cancel_status` once the join completes; callers may ignore it.
+    /// Dropping the client also ends the session, but without waiting.
+    pub fn stop(mut self) -> ClientStats {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        self.stats()
     }
 }
 
@@ -1852,6 +1855,35 @@ mod tests {
         let snapshot = st.snapshot();
         assert_eq!(snapshot.net_elapsed, Duration::from_secs(1));
         assert_eq!(snapshot.net.video_bytes, 2_500_000);
+    }
+
+    #[test]
+    fn stop_returns_final_stats_after_pipeline_thread_joins() {
+        let stats = Arc::new(Mutex::new(StatsState::new()));
+        let thread_stats = stats.clone();
+        let thread = Some(thread::spawn(move || {
+            if let Ok(mut st) = thread_stats.lock() {
+                st.frames_decoded = 9;
+                st.host_cancel_status = session::ShutdownCancelStatus::Attempted;
+            }
+        }));
+        let client = Client {
+            latest: Arc::new(Mutex::new(None)),
+            event_rx: None,
+            frame_pending: Arc::new(AtomicBool::new(false)),
+            control: Arc::new(OnceLock::new()),
+            audio_rx: None,
+            shared: Default::default(),
+            stats,
+            stop: Arc::new(AtomicBool::new(false)),
+            thread,
+        };
+        let snap = client.stop();
+        assert_eq!(snap.frames_decoded, 9);
+        assert_eq!(
+            snap.host_cancel_status,
+            session::ShutdownCancelStatus::Attempted
+        );
     }
 
     #[test]
