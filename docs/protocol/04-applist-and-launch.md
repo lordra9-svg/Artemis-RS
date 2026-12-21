@@ -190,7 +190,12 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   `session::UNCONFIRMED_LAUNCH_ROLLBACK_SKIPPED_MARKER`, detectable with
   `session::is_unconfirmed_launch_rollback_skipped`; the caller must reconcile
   host state (`/serverinfo` current game or `/resume`) before retrying because
-  the host may have committed a new session.
+  the host may have committed a new session. If an armed startup rollback
+  `/cancel` is attempted but not confirmed (for example a pre-write resolver
+  failure), the returned error carries `session::STARTUP_ROLLBACK_FAILED_MARKER`,
+  detectable with `session::is_startup_rollback_failed`; the host session may
+  still be running and must be reconciled. Successful rollback and Rejected
+  paths preserve the original error without either marker.
 - **Cancel resolver pool isolation:** hostname resolution for established
   session teardown `/cancel`, startup/rollback cleanup `/cancel`, and direct
   timed `/cancel` each uses its own bounded resolver admission pool, separate

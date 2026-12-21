@@ -98,7 +98,9 @@ response reads for every request spend from that same deadline.
   cleanup described above; if an unconfirmed launch skips rollback because an
   incumbent local owner is registered, `StreamSession::start` returns an error
   marked for `session::is_unconfirmed_launch_rollback_skipped` so callers know
-  to reconcile host state.
+  to reconcile host state; a failed managed rollback `/cancel` is likewise
+  marked for `session::is_startup_rollback_failed` because the host session may
+  still be running.
 
 ## Goal
 

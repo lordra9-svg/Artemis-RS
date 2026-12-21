@@ -228,8 +228,10 @@ impl EventShared {
 /// session; an unconfirmed launch error (transport/TLS/timeout, malformed
 /// response, or missing session URL) may have committed despite the error, so
 /// both run cleanup cancel while the per-cancellation-target startup lease is
-/// held; cancel errors are ignored and the original launch/start error is
-/// preserved. A definitive launch rejection (host responded launch refused, or
+/// held. The original launch/start error is preserved; a failed rollback on a
+/// normal error path is appended as a reconciliation marker, while the Drop
+/// fallback for panic/unwind ignores cancel errors because no error value can be
+/// decorated. A definitive launch rejection (host responded launch refused, or
 /// the request was never sent) did not commit a host session, so it disarms the
 /// guard and must not send another cancel. Disarm on success too. A confirmed
 /// launch whose RTSP handshake exceeded the shared `STARTUP_RTSP_TIMEOUT`
@@ -245,7 +247,9 @@ impl EventShared {
 /// launch (`launch_attempt` returned `Ok`) that later fails during attachment,
 /// RTSP, or startup always rolls back: the host accepted a fresh launch, so the
 /// old local owner may be stale and leaving the accepted session running would
-/// orphan it.
+/// orphan it. Normal error paths perform the rollback explicitly so a failed
+/// `/cancel` is surfaced in the returned error; Drop remains the RAII fallback
+/// for panic/unwind (where no error value can be decorated).
 ///
 /// The protocol's `/cancel` identifies only `uniqueid` (and the destination
 /// host/HTTPS port), with no attempt or session token, so this cleanup cancel
@@ -290,13 +294,21 @@ impl<'a> StartupCancel<'a> {
             && (self.launch_confirmed
                 || startup_may_clear_stale_session(self.key, self.owner_before_wait))
     }
+
+    /// Perform the armed rollback once, returning `None` when incumbent gating
+    /// skipped it. Disarms before sending so Drop cannot duplicate the attempt.
+    fn rollback_now(&mut self) -> Option<crate::Result<()>> {
+        if !self.should_cancel() {
+            return None;
+        }
+        self.armed = false;
+        Some(self.client.cancel_startup_with_timeout(CANCEL_TIMEOUT))
+    }
 }
 
 impl Drop for StartupCancel<'_> {
     fn drop(&mut self) {
-        if self.should_cancel() {
-            let _ = self.client.cancel_startup_with_timeout(CANCEL_TIMEOUT);
-        }
+        let _ = self.rollback_now();
     }
 }
 
@@ -332,6 +344,45 @@ fn with_unconfirmed_rollback_skipped_context(error: crate::Error) -> crate::Erro
     crate::Error::Protocol(format!(
         "{error}; {UNCONFIRMED_LAUNCH_ROLLBACK_SKIPPED_MARKER}; reconcile host session state (/serverinfo current game or /resume) before retrying"
     ))
+}
+
+/// Stable marker embedded in managed [`StreamSession::start`] errors when a
+/// startup rollback `/cancel` was attempted but not confirmed. The host session
+/// may still be running; callers should reconcile host state before retrying.
+/// Prefer [`is_startup_rollback_failed`] over parsing error text.
+pub const STARTUP_ROLLBACK_FAILED_MARKER: &str =
+    "startup rollback cancel failed; host session may still be running";
+
+/// Whether a managed [`StreamSession::start`] error reports that startup
+/// rollback `/cancel` was attempted but not confirmed. Inspect/reconcile host
+/// state (`/serverinfo` current game or `/resume`) before retrying.
+pub fn is_startup_rollback_failed(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::Protocol(message) if message.contains(STARTUP_ROLLBACK_FAILED_MARKER)
+    )
+}
+
+fn with_startup_rollback_failed_context(
+    error: crate::Error,
+    cancel_error: &crate::Error,
+) -> crate::Error {
+    crate::Error::Protocol(format!(
+        "{error}; {STARTUP_ROLLBACK_FAILED_MARKER}: {cancel_error}; reconcile host session state (/serverinfo current game or /resume) before retrying"
+    ))
+}
+
+/// Explicitly run an armed startup rollback and decorate the original start
+/// error when the rollback cannot be confirmed. Incumbent-gated skips keep
+/// their existing disposition and are handled by the caller.
+fn finish_startup_rollback(
+    startup_cancel: &mut StartupCancel<'_>,
+    error: crate::Error,
+) -> crate::Error {
+    match startup_cancel.rollback_now() {
+        Some(Ok(())) | None => error,
+        Some(Err(cancel_error)) => with_startup_rollback_failed_context(error, &cancel_error),
+    }
 }
 
 /// Send the initial stale-session `/cancel` before launch at most once and
@@ -1391,9 +1442,11 @@ impl StreamSession {
     ///
     /// If `/launch` is unconfirmed while a local incumbent owner is registered,
     /// rollback `/cancel` is skipped to protect the incumbent and the returned
-    /// error is marked for [`is_unconfirmed_launch_rollback_skipped`]; callers
-    /// must reconcile host session state (`/serverinfo` current game or
-    /// `/resume`) before retrying.
+    /// error is marked for [`is_unconfirmed_launch_rollback_skipped`]; if an
+    /// armed startup rollback `/cancel` fails, the returned error is marked for
+    /// [`is_startup_rollback_failed`]. In either case callers must reconcile
+    /// host session state (`/serverinfo` current game or `/resume`) before
+    /// retrying.
     pub fn start(
         client: crate::launch::PairedClient,
         host: &str,
@@ -1467,120 +1520,152 @@ impl StreamSession {
                     // launch failure.
                     return Err(with_unconfirmed_rollback_skipped_context(err));
                 }
-                return Err(err);
+                return Err(finish_startup_rollback(&mut startup_cancel, err));
             }
         };
-        // The launch response's `rtsp_url` carries the HOST's own view of its
-        // address — e.g. a VM's internal 192.168.122.x behind the box's NAT, which
-        // the client can't reach. Reconnect RTSP at the address we actually dialed
-        // (`host`), keeping the host's advertised port. Without this the RTSP
-        // handshake hangs on the unreachable internal IP and video never starts.
-        let rtsp_port = session
-            .rtsp_url
-            .rsplit(':')
-            .next()
-            .and_then(|p| p.trim_end_matches('/').parse::<u16>().ok())
-            .unwrap_or(48010);
-        let rtsp_url = format!("rtsp://{host}:{rtsp_port}");
-        let mut rtsp = RtspClient::new(&rtsp_url, STARTUP_RTSP_TIMEOUT)?;
-
-        // Bind the media ports we advertise in RTSP SETUP (X-GS-ClientPort=
-        // 50000-50001) so the host streams to where we listen, whether it uses the
-        // SETUP port or the ping source. Fall back to ephemeral if taken. Bound
-        // before the handshake so the announce can state the receive buffer the OS
-        // actually granted (a host that knows it can skip pacing its frames).
-        let (video, video_rcvbuf) = bind_media(50000, VIDEO_RCVBUF)?;
-        let (audio, audio_rcvbuf) = bind_media(50001, AUDIO_RCVBUF)?;
-        let announce = crate::rtsp::AnnounceConfig {
-            recv_buffer_bytes: video_rcvbuf.min(u32::MAX as usize) as u32,
-            ..announce.clone()
-        };
-        let rs = rtsp.handshake(&announce)?; // OPTIONS..ANNOUNCE..PLAY — arms the host
-
-        let resolve_deadline = std::time::Instant::now() + STARTUP_RESOLVE_TIMEOUT;
-        let control_addr =
-            resolve_endpoint_ipv4_until(host, rs.ports.control_port, resolve_deadline)?;
-        let video_addr = resolve_endpoint_ipv4_until(host, rs.ports.video_port, resolve_deadline)?;
-        let audio_addr = resolve_endpoint_ipv4_until(host, rs.ports.audio_port, resolve_deadline)?;
-
-        // Control thread: owns ENet from connect to teardown.
-        let (cmd_tx, cmd_rx) = mpsc::channel::<ControlCmd>();
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<crate::Result<()>>(1);
-        let rtt_us = Arc::new(AtomicU32::new(0));
-        let stop = Arc::new(AtomicBool::new(false));
-        let terminal = events.shared.clone();
-        let counters = Arc::new(NetCounters::default());
-        let mut threads = Vec::with_capacity(3);
-        {
-            let (rtt, ev) = (rtt_us.clone(), events.clone());
-            let connect_data = rs.control_connect_data;
-            let spawned = std::thread::Builder::new()
-                .name("starfire-control".into())
-                .spawn(move || control_loop(control_addr, connect_data, ready_tx, cmd_rx, rtt, ev));
-            match spawned {
-                Ok(handle) => threads.push(handle),
-                Err(e) => {
-                    return Err(crate::Error::Protocol(format!("spawn control thread: {e}")));
-                }
-            }
+        struct Attachment {
+            control: ControlHandle,
+            stop: Arc<AtomicBool>,
+            threads: Vec<std::thread::JoinHandle<()>>,
+            pool: Arc<Mutex<Vec<Vec<u8>>>>,
+            counters: Arc<NetCounters>,
+            terminal: Arc<EventShared>,
+            rcvbuf: (usize, usize),
         }
-        match ready_rx.recv() {
-            Ok(Ok(())) => {}
-            Ok(Err(e)) => {
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                for t in threads.drain(..) {
-                    let _ = t.join();
-                }
-                events.discard_pending_events();
-                return Err(e);
-            }
-            Err(_) => {
-                stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                for t in threads.drain(..) {
-                    let _ = t.join();
-                }
-                events.discard_pending_events();
-                return Err(crate::Error::Protocol("control thread exited".into()));
-            }
-        }
-        let control = ControlHandle { tx: cmd_tx, rtt_us };
 
-        // Each socket pings its OWN stream's port with the same session payload:
-        // the host routes each stream's RTP back to the source address+port of the
-        // ping that arrived on that stream's port. [SOURCE: observed Sunshine wire
-        // behavior — distinct source ports ping distinct server ports with the same
-        // 16-byte payload; verified against stock Sunshine from a separate client
-        // machine, both video and audio routed correctly.]
-        let pool = Arc::new(Mutex::new(Vec::new()));
-        let ping_payload = Arc::new(rs.ping_payload);
-        for (sock, ping_addr) in [(video, video_addr), (audio, audio_addr)] {
-            let ctx = RecvCtx {
-                sock,
-                ping_addr,
-                host_ip: video_addr.ip(),
-                audio_port: rs.ports.audio_port,
-                ping_payload: ping_payload.clone(),
-                events: events.clone(),
-                pool: pool.clone(),
-                counters: counters.clone(),
-                stop: stop.clone(),
+        let attachment = (|| -> crate::Result<Attachment> {
+            // The launch response's `rtsp_url` carries the HOST's own view of its
+            // address — e.g. a VM's internal 192.168.122.x behind the box's NAT, which
+            // the client can't reach. Reconnect RTSP at the address we actually dialed
+            // (`host`), keeping the host's advertised port. Without this the RTSP
+            // handshake hangs on the unreachable internal IP and video never starts.
+            let rtsp_port = session
+                .rtsp_url
+                .rsplit(':')
+                .next()
+                .and_then(|p| p.trim_end_matches('/').parse::<u16>().ok())
+                .unwrap_or(48010);
+            let rtsp_url = format!("rtsp://{host}:{rtsp_port}");
+            let mut rtsp = RtspClient::new(&rtsp_url, STARTUP_RTSP_TIMEOUT)?;
+
+            // Bind the media ports we advertise in RTSP SETUP (X-GS-ClientPort=
+            // 50000-50001) so the host streams to where we listen, whether it uses the
+            // SETUP port or the ping source. Fall back to ephemeral if taken. Bound
+            // before the handshake so the announce can state the receive buffer the OS
+            // actually granted (a host that knows it can skip pacing its frames).
+            let (video, video_rcvbuf) = bind_media(50000, VIDEO_RCVBUF)?;
+            let (audio, audio_rcvbuf) = bind_media(50001, AUDIO_RCVBUF)?;
+            let announce = crate::rtsp::AnnounceConfig {
+                recv_buffer_bytes: video_rcvbuf.min(u32::MAX as usize) as u32,
+                ..announce.clone()
             };
-            let spawned = std::thread::Builder::new()
-                .name("starfire-media".into())
-                .spawn(move || recv_loop(ctx));
-            match spawned {
-                Ok(handle) => threads.push(handle),
-                Err(e) => {
+            let rs = rtsp.handshake(&announce)?; // OPTIONS..ANNOUNCE..PLAY — arms the host
+
+            let resolve_deadline = std::time::Instant::now() + STARTUP_RESOLVE_TIMEOUT;
+            let control_addr =
+                resolve_endpoint_ipv4_until(host, rs.ports.control_port, resolve_deadline)?;
+            let video_addr =
+                resolve_endpoint_ipv4_until(host, rs.ports.video_port, resolve_deadline)?;
+            let audio_addr =
+                resolve_endpoint_ipv4_until(host, rs.ports.audio_port, resolve_deadline)?;
+
+            // Control thread: owns ENet from connect to teardown.
+            let (cmd_tx, cmd_rx) = mpsc::channel::<ControlCmd>();
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<crate::Result<()>>(1);
+            let rtt_us = Arc::new(AtomicU32::new(0));
+            let stop = Arc::new(AtomicBool::new(false));
+            let terminal = events.shared.clone();
+            let counters = Arc::new(NetCounters::default());
+            let mut threads = Vec::with_capacity(3);
+            {
+                let (rtt, ev) = (rtt_us.clone(), events.clone());
+                let connect_data = rs.control_connect_data;
+                let spawned = std::thread::Builder::new()
+                    .name("starfire-control".into())
+                    .spawn(move || {
+                        control_loop(control_addr, connect_data, ready_tx, cmd_rx, rtt, ev)
+                    });
+                match spawned {
+                    Ok(handle) => threads.push(handle),
+                    Err(e) => {
+                        return Err(crate::Error::Protocol(format!("spawn control thread: {e}")));
+                    }
+                }
+            }
+            match ready_rx.recv() {
+                Ok(Ok(())) => {}
+                Ok(Err(e)) => {
                     stop.store(true, std::sync::atomic::Ordering::Relaxed);
-                    let _ = control.tx.send(ControlCmd::Stop);
                     for t in threads.drain(..) {
                         let _ = t.join();
                     }
                     events.discard_pending_events();
-                    return Err(crate::Error::Protocol(format!("spawn media thread: {e}")));
+                    return Err(e);
+                }
+                Err(_) => {
+                    stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                    for t in threads.drain(..) {
+                        let _ = t.join();
+                    }
+                    events.discard_pending_events();
+                    return Err(crate::Error::Protocol("control thread exited".into()));
                 }
             }
-        }
+            let control = ControlHandle { tx: cmd_tx, rtt_us };
+
+            // Each socket pings its OWN stream's port with the same session payload:
+            // the host routes each stream's RTP back to the source address+port of the
+            // ping that arrived on that stream's port. [SOURCE: observed Sunshine wire
+            // behavior — distinct source ports ping distinct server ports with the same
+            // 16-byte payload; verified against stock Sunshine from a separate client
+            // machine, both video and audio routed correctly.]
+            let pool = Arc::new(Mutex::new(Vec::new()));
+            let ping_payload = Arc::new(rs.ping_payload);
+            for (sock, ping_addr) in [(video, video_addr), (audio, audio_addr)] {
+                let ctx = RecvCtx {
+                    sock,
+                    ping_addr,
+                    host_ip: video_addr.ip(),
+                    audio_port: rs.ports.audio_port,
+                    ping_payload: ping_payload.clone(),
+                    events: events.clone(),
+                    pool: pool.clone(),
+                    counters: counters.clone(),
+                    stop: stop.clone(),
+                };
+                let spawned = std::thread::Builder::new()
+                    .name("starfire-media".into())
+                    .spawn(move || recv_loop(ctx));
+                match spawned {
+                    Ok(handle) => threads.push(handle),
+                    Err(e) => {
+                        stop.store(true, std::sync::atomic::Ordering::Relaxed);
+                        let _ = control.tx.send(ControlCmd::Stop);
+                        for t in threads.drain(..) {
+                            let _ = t.join();
+                        }
+                        events.discard_pending_events();
+                        return Err(crate::Error::Protocol(format!("spawn media thread: {e}")));
+                    }
+                }
+            }
+
+            Ok(Attachment {
+                control,
+                stop,
+                threads,
+                pool,
+                counters,
+                terminal,
+                rcvbuf: (video_rcvbuf, audio_rcvbuf),
+            })
+        })();
+        let attachment = match attachment {
+            Ok(attachment) => attachment,
+            Err(err) => {
+                return Err(finish_startup_rollback(&mut startup_cancel, err));
+            }
+        };
 
         startup_cancel.disarm();
         drop(startup_cancel);
@@ -1592,13 +1677,13 @@ impl StreamSession {
         Ok(Self {
             client,
             owner,
-            control,
-            stop,
-            threads,
-            pool,
-            counters,
-            terminal,
-            rcvbuf: (video_rcvbuf, audio_rcvbuf),
+            control: attachment.control,
+            stop: attachment.stop,
+            threads: attachment.threads,
+            pool: attachment.pool,
+            counters: attachment.counters,
+            terminal: attachment.terminal,
+            rcvbuf: attachment.rcvbuf,
             workers_stopped: false,
             cancel_requested: false,
             cancel_status: ShutdownCancelStatus::NotAttempted,
@@ -2892,6 +2977,31 @@ mod tests {
 
         let refusal = crate::Error::Protocol("launch failed: status 400".into());
         assert!(!is_unconfirmed_launch_rollback_skipped(&refusal));
+        assert!(!is_startup_rollback_failed(&refusal));
+    }
+
+    #[test]
+    fn startup_rollback_failure_is_surfaced_in_error() {
+        let key = lease_key("startup-rollback-failed-id", "127.0.0.1", 0);
+        let identity =
+            crate::pairing::ClientIdentity::generate("starfire-startup-rollback-test").unwrap();
+        let https =
+            crate::https::HttpsClient::new(&identity.cert_pem, &identity.key_pem, None).unwrap();
+        let client =
+            crate::launch::PairedClient::new(https, &key.host, key.https_port, &key.uniqueid);
+        let mut guard = StartupCancel::new(&client, &key, None);
+        guard.confirm_launch();
+        let base = crate::Error::Protocol("rtsp handshake failed".into());
+        let marked = finish_startup_rollback(&mut guard, base);
+        assert!(is_startup_rollback_failed(&marked));
+        let text = marked.to_string();
+        assert!(text.contains("rtsp handshake failed"));
+        assert!(text.contains(STARTUP_ROLLBACK_FAILED_MARKER));
+        assert!(text.contains("/serverinfo") && text.contains("/resume"));
+        assert!(
+            !guard.should_cancel(),
+            "explicit rollback failure must not leave Drop armed for a duplicate attempt"
+        );
     }
 
     #[test]

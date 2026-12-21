@@ -746,9 +746,9 @@ fn validate_locked_extent(
     })?;
     let scan = scan0 as usize;
     if scan < start || scan >= end {
-        return Err(DecodeError::Failed(format!(
-            "media foundation: scanline pointer {scan:#x} is outside locked buffer [{start:#x}, {end:#x})"
-        )));
+        return Err(DecodeError::Failed(
+            "media foundation: scanline pointer is outside locked buffer bounds".into(),
+        ));
     }
     let scan_end = scan.checked_add(read_len).ok_or_else(|| {
         DecodeError::Failed("media foundation: locked surface read size overflow".into())
@@ -957,7 +957,14 @@ mod tests {
         assert!(validate_locked_extent(scan, std::ptr::null(), 0x100, 0x20).is_err());
         assert!(validate_locked_extent(scan, start, 0, 0x20).is_err());
         assert!(validate_locked_extent(0x0ff0usize as *const u8, start, 0x100, 0x20).is_err());
-        assert!(validate_locked_extent(end, start, 0x100, 0x20).is_err());
+        let outside = validate_locked_extent(end, start, 0x100, 0x20)
+            .expect_err("end pointer must be rejected as outside locked bounds")
+            .to_string();
+        assert!(outside.contains("outside locked buffer bounds"));
+        assert!(
+            !outside.contains("0x"),
+            "diagnostic must not expose raw native addresses: {outside}"
+        );
         assert!(validate_locked_extent(0x10f0usize as *const u8, start, 0x100, 0x20).is_err());
         assert!(validate_locked_extent(scan, start, usize::MAX, 0x20).is_err());
 

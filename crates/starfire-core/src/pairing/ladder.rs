@@ -517,27 +517,22 @@ mod tests {
             .to_string();
         println!("using appid={appid}");
 
-        let rikey = crate::hex::encode(&random_bytes::<16>().unwrap());
-        let launch_path = format!(
-            "/launch?uniqueid={uid}&appid={appid}&mode=1920x1080x60&additionalStates=1&sops=0\
-             &rikey={rikey}&rikeyid=12345&localAudioPlayMode=0&surroundAudioInfo=196610\
-             &remoteControllersBitmap=0&gcmap=0&hdrMode=0"
-        );
-        let launch = https
-            .get("127.0.0.1", 47984, &launch_path, Duration::from_secs(15))
-            .unwrap();
-        println!("===== LAUNCH ({}) =====", launch.status);
-        println!("{}", String::from_utf8_lossy(&launch.body));
+        let client = crate::launch::PairedClient::new(https, "127.0.0.1", 47984, &uid);
+        let session = match client.launch_attempt(&appid, &crate::launch::LaunchConfig::default()) {
+            Ok(session) => session,
+            Err(crate::launch::LaunchFailure::Rejected(err)) => {
+                panic!("launch rejected: {err}");
+            }
+            Err(crate::launch::LaunchFailure::Unconfirmed(err)) => {
+                let _cancel = LiveLaunchCancel::new(&client);
+                panic!("launch unconfirmed (cleanup armed): {err}");
+            }
+        };
+        println!("===== LAUNCH ok =====");
+        println!("session: {session:?}");
 
         // Tidy up so we don't leave a session running.
-        let cancel = https
-            .get(
-                "127.0.0.1",
-                47984,
-                &format!("/cancel?uniqueid={uid}"),
-                Duration::from_secs(5),
-            )
-            .map(|r| r.status);
+        let cancel = client.cancel_with_timeout(Duration::from_secs(5));
         println!("===== CANCEL = {cancel:?} =====");
     }
 
@@ -578,9 +573,16 @@ mod tests {
             .find(|a| a.title == "Desktop")
             .expect("Desktop app");
 
-        let session = client
-            .launch(&desktop.id, &LaunchConfig::default())
-            .expect("launch");
+        let session = match client.launch_attempt(&desktop.id, &LaunchConfig::default()) {
+            Ok(session) => session,
+            Err(crate::launch::LaunchFailure::Rejected(err)) => {
+                panic!("launch rejected: {err}");
+            }
+            Err(crate::launch::LaunchFailure::Unconfirmed(err)) => {
+                let _cancel = LiveLaunchCancel::new(&client);
+                panic!("launch unconfirmed (cleanup armed): {err}");
+            }
+        };
         println!("session: {session:?}");
         assert!(session.rtsp_url.starts_with("rtsp://"));
         assert!(session.game_session);
@@ -657,11 +659,17 @@ mod tests {
         client: &'a crate::launch::PairedClient,
         app_id: &str,
     ) -> (crate::launch::Session, LiveLaunchCancel<'a>) {
-        use crate::launch::LaunchConfig;
-        let session = client
-            .launch(app_id, &LaunchConfig::default())
-            .expect("launch");
-        (session, LiveLaunchCancel::new(client))
+        use crate::launch::{LaunchConfig, LaunchFailure};
+        match client.launch_attempt(app_id, &LaunchConfig::default()) {
+            Ok(session) => (session, LiveLaunchCancel::new(client)),
+            Err(LaunchFailure::Rejected(err)) => {
+                panic!("launch rejected: {err}");
+            }
+            Err(LaunchFailure::Unconfirmed(err)) => {
+                let _guard = LiveLaunchCancel::new(client);
+                panic!("launch unconfirmed (cleanup armed): {err}");
+            }
+        }
     }
 
     /// Live F5: pair, launch, then run the full RTSP handshake and assert the
