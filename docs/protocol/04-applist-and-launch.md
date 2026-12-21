@@ -206,15 +206,16 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   `session::is_stale_cleanup_skipped_after_abandoned`, so the caller can
   reconcile host state and retry. Successful rollback and Rejected paths with no
   such history preserve the original error without these markers.
-- **Cancel resolver pool isolation:** hostname resolution for established
-  session teardown `/cancel`, startup/rollback cleanup `/cancel`, and direct
-  timed `/cancel` each uses its own bounded resolver admission pool, separate
-  from shared probes/startup lookups and from each other, so stuck lookups from
-  one class cannot consume every admission slot and starve a healthy
-  established teardown (or another cancel class). Each pool is itself bounded
-  (with the shared pool, total detached resolver workers remain capped); direct
-  IP literals still bypass resolution and admission entirely, and the request's
-  overall deadline and request-write reserve are unchanged.
+- **Resolver pool isolation (attachment + cancels):** hostname resolution for
+  admitted-launch attachment (RTSP connect and startup endpoint resolution),
+  established session teardown `/cancel`, startup/rollback cleanup `/cancel`,
+  and direct timed `/cancel` each uses its own bounded resolver admission pool,
+  separate from shared probes/lookups and from each other, so stuck shared
+  lookups cannot starve attachment after a confirmed launch or starve a healthy
+  established teardown. Each pool is itself bounded (with the shared pool,
+  total detached resolver workers remain capped); direct IP literals still
+  bypass resolution and admission entirely, and the request's overall deadline
+  and request-write reserve are unchanged.
 - **RTSP shared-budget rollback cliff:** after a confirmed `/launch`, startup
   cleanup also runs when the RTSP handshake fails. The handshake uses one shared
   10 s deadline across all seven requests (see

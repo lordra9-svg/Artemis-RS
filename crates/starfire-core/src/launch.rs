@@ -87,11 +87,12 @@ pub struct Session {
 ///   off an otherwise valid response, a malformed/partial response, a 5xx, or a
 ///   200 response missing `sessionUrl0`). The error is not proof that
 ///   relaunching is safe: inspect host state (`/serverinfo` current game /
-///   `/resume`) and clean up the session before retrying. A cleanup `/cancel`
-///   identifies only this paired `uniqueid`, not the failed attempt, so it can
-///   stop a successor session for the same paired identity; serialize
-///   same-target attempts and clean up deliberately rather than blindly
-///   relaunching. Managed `StreamSession::start` marks an `Unconfirmed` failure
+///   `/resume`) and clean up the session before retrying. Sunshine `/cancel`
+///   is host-wide across any paired identity at the same normalized host +
+///   HTTPS port, not attempt-scoped, so it can stop a successor session for the
+///   same host/port; serialize same-target attempts and clean up deliberately
+///   rather than blindly relaunching. Managed `StreamSession::start` marks an
+///   `Unconfirmed` failure
 ///   whose rollback was skipped for an incumbent owner so callers can detect it
 ///   with `session::is_unconfirmed_launch_rollback_skipped` and reconcile host
 ///   state.
@@ -106,8 +107,9 @@ pub enum LaunchFailure {
     /// response, or a 200 response without a session URL: the host may have
     /// committed a session. This includes a committed launch whose valid
     /// response missed the one cumulative HTTPS deadline (see
-    /// `HttpsClient::get_with_phase`): cleanup then sends the uniqueid-only
-    /// `/cancel`, which cannot distinguish it from a successor session.
+    /// `HttpsClient::get_with_phase`): cleanup then sends the host-wide
+    /// `/cancel`, which cannot distinguish it from a successor session at the
+    /// same host/HTTPS port.
     Unconfirmed(crate::Error),
 }
 
@@ -285,7 +287,7 @@ impl PairedClient {
     /// pre-write non-send distinctly from an attempted cancellation
     /// (`ShutdownCancelStatus::NotSent` vs `Attempted`). Teardown still makes
     /// at most one attempt: a non-send is not automatically retried across later
-    /// shutdown/Drop because a later uniqueid-only cancel could stop a successor
+    /// shutdown/Drop because a later host-wide cancel could stop a successor
     /// session. Hostname resolution uses the isolated
     /// established-teardown-cancel admission pool so shared/startup/rollback/
     /// direct-cancel lookups cannot starve a healthy established teardown.

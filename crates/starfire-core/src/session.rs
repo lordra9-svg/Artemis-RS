@@ -421,6 +421,21 @@ fn finish_startup_rollback(
     }
 }
 
+/// Finish an unconfirmed launch error exactly once: either perform the armed
+/// rollback now, or record the incumbent-skip disposition and disarm the guard so
+/// a later Drop (for example after the incumbent owner disappears) cannot send a
+/// hidden host-wide cancel that contradicts the returned error.
+fn finish_unconfirmed_launch_failure(
+    startup_cancel: &mut StartupCancel<'_>,
+    error: crate::Error,
+) -> crate::Error {
+    if !startup_cancel.should_cancel() {
+        startup_cancel.disarm();
+        return with_unconfirmed_rollback_skipped_context(error);
+    }
+    finish_startup_rollback(startup_cancel, error)
+}
+
 /// Send the initial stale-session `/cancel` before launch at most once and
 /// keep any failure so a later launch error reports it. No retry is attempted:
 /// Sunshine `/cancel` is host-wide (no attempt or session token), so if the
@@ -1449,15 +1464,21 @@ fn control_loop(
 }
 
 /// Resolve a startup endpoint to an IPv4 address within a bounded deadline via
-/// the shared discovery resolver admission pool (teardown `/cancel` has its own
-/// isolated pool). Direct IP literals bypass the limiter. Failures keep mapping
-/// to `Protocol` with the same `resolve`/`no IPv4` text.
+/// the isolated startup-attachment resolver admission pool (separate from shared
+/// probes and cancel pools). Direct IP literals bypass the limiter. Failures
+/// keep mapping to `Protocol` with the same `resolve`/`no IPv4` text.
 fn resolve_endpoint_ipv4_until(
     host: &str,
     port: u16,
     deadline: std::time::Instant,
 ) -> crate::Result<std::net::SocketAddr> {
-    let addrs = crate::discovery::resolve_until(host, port, deadline).map_err(|e| {
+    let addrs = crate::discovery::resolve_until_with_admission(
+        host,
+        port,
+        deadline,
+        crate::discovery::ResolverAdmission::StartupAttachment,
+    )
+    .map_err(|e| {
         let detail = match e {
             crate::Error::Io(io) => io.to_string(),
             other => other.to_string(),
@@ -1562,14 +1583,7 @@ impl StreamSession {
                     startup_cancel.disarm();
                     return Err(err);
                 }
-                if !startup_cancel.should_cancel() {
-                    // Unconfirmed launch behind an incumbent: rollback was
-                    // intentionally skipped to protect the incumbent, so mark
-                    // the error for reconciliation instead of returning a plain
-                    // launch failure.
-                    return Err(with_unconfirmed_rollback_skipped_context(err));
-                }
-                return Err(finish_startup_rollback(&mut startup_cancel, err));
+                return Err(finish_unconfirmed_launch_failure(&mut startup_cancel, err));
             }
         };
         struct Attachment {
@@ -3031,6 +3045,42 @@ mod tests {
         assert!(!is_unconfirmed_launch_rollback_skipped(&refusal));
         assert!(!is_startup_rollback_failed(&refusal));
         assert!(!is_stale_cleanup_skipped_after_abandoned(&refusal));
+    }
+
+    #[test]
+    fn unconfirmed_skip_disarms_so_late_owner_removal_cannot_send_cancel() {
+        let key = lease_key("unconfirmed-skip-owner-race-id", "127.0.0.105", 0);
+        let identity =
+            crate::pairing::ClientIdentity::generate("starfire-unconfirmed-skip-race").unwrap();
+        let https =
+            crate::https::HttpsClient::new(&identity.cert_pem, &identity.key_pem, None).unwrap();
+        let client = crate::launch::PairedClient::new(
+            https,
+            &key.host,
+            key.https_port,
+            "unconfirmed-skip-race-client",
+        );
+        // This start saw no owner when it began waiting, but an earlier start
+        // registers an owner before this start handles an unconfirmed failure.
+        let mut guard = StartupCancel::new(&client, &key, None);
+        let incumbent = SessionOwner::register(key.clone());
+        assert!(!guard.should_cancel());
+        let base = crate::Error::Protocol("launch: timed out".into());
+        let marked = finish_unconfirmed_launch_failure(&mut guard, base);
+        assert!(is_unconfirmed_launch_rollback_skipped(&marked));
+        assert!(
+            !guard.should_cancel(),
+            "skip path must disarm the guard so Drop cannot re-check later"
+        );
+        // Incumbent teardown removes the generation before guard Drop.
+        drop(incumbent);
+        assert!(SessionOwner::current_generation(&key).is_none());
+        assert!(
+            !guard.should_cancel(),
+            "late owner removal must not turn the skip disposition into a Drop cancel"
+        );
+        assert!(guard.rollback_now().is_none());
+        drop(guard);
     }
 
     #[test]

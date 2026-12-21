@@ -118,12 +118,15 @@ pub(crate) fn connect_with_timeout(
 
 /// Which bounded resolver admission pool a hostname lookup uses.
 ///
-/// Established teardown, startup/rollback cleanup, and direct timed cancels
-/// each get their own bounded pool so stuck lookups from one class cannot
-/// consume every slot and starve a healthy established session teardown.
+/// Admitted-launch attachment (RTSP connect + startup endpoint resolution),
+/// established teardown, startup/rollback cleanup, and direct timed cancels
+/// each get their own bounded pool so stuck shared probes/lookups or other
+/// cancel classes cannot consume every slot and starve a healthy attachment or
+/// established session teardown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResolverAdmission {
     Shared,
+    StartupAttachment,
     EstablishedTeardownCancel,
     StartupCancel,
     DirectCancel,
@@ -174,28 +177,27 @@ pub(crate) fn connect_until_with_admission(
 /// Capacity acquisition waits only until the caller's overall deadline and
 /// maps expiry to `TimedOut`.
 ///
-/// Shared lifecycle lookups, established teardown `/cancel`, startup/rollback
-/// cleanup `/cancel`, and direct timed `/cancel` each use separate pools:
-/// established session teardown has its own bounded slots so stuck shared
-/// probes/startup lookups or stuck startup/rollback/direct cancels to unrelated
-/// hosts cannot starve a healthy established teardown, and teardown lookups
-/// cannot consume shared or other cancel-class slots. Total detached workers
-/// are bounded by the sum of all pool caps.
+/// Shared lifecycle lookups, admitted-launch attachment (RTSP connect and
+/// startup endpoint resolution), established teardown `/cancel`,
+/// startup/rollback cleanup `/cancel`, and direct timed `/cancel` each use
+/// separate pools. Startup attachment has its own bounded slots so stuck shared
+/// probes/lookups cannot starve resolution after a confirmed launch, and
+/// established session teardown has its own slots so stuck shared or other
+/// cancel-class lookups cannot starve it; no class consumes another's slots.
+/// Total detached workers are bounded by the sum of all pool caps.
 ///
 /// Tradeoff / residual: bounding detached workers turns stalls into admission
 /// contention within the affected pool. If all `MAX_CONCURRENT_RESOLVERS`
 /// shared lookups are stuck, a subsequent healthy shared hostname lookup can
 /// wait for a slot until its deadline and fail `TimedOut` without ever starting
-/// its resolver call. Established teardown has its own
-/// `MAX_CONCURRENT_ESTABLISHED_TEARDOWN_CANCEL_RESOLVERS` pool, so shared or
-/// other cancel-class stalls do not block it; if all established-teardown slots
-/// are themselves stuck, another established teardown can still time out the
-/// same way. The startup-cancel and direct-cancel pools have the same residual
-/// within their own classes. A slot is released only when the blocking OS
-/// resolver call returns, and waiting for a slot never extends beyond the
-/// caller's overall deadline (so the connect timeline stays bounded). Direct IP
-/// literals bypass resolution entirely and take neither a slot nor any of this
-/// admission contention.
+/// its resolver call. Startup attachment, established teardown, startup-cancel,
+/// and direct-cancel each have their own pools so shared or other-class stalls
+/// do not block them; if all slots in one of those pools are themselves stuck,
+/// another lookup in that same class can still time out the same way. A slot is
+/// released only when the blocking OS resolver call returns, and waiting for a
+/// slot never extends beyond the caller's overall deadline (so the connect
+/// timeline stays bounded). Direct IP literals bypass resolution entirely and
+/// take neither a slot nor any of this admission contention.
 ///
 /// There is no low-risk cancellation or fairness fix with std-only blocking
 /// resolution: stalled workers cannot be preempted, the limiter cannot tell a
@@ -204,6 +206,10 @@ pub(crate) fn connect_until_with_admission(
 /// growth or let one blocking call exceed the caller's deadline. Callers that
 /// need guaranteed lookup progress should prefer IP literals where possible.
 const MAX_CONCURRENT_RESOLVERS: usize = 8;
+/// Separate bounded pool for admitted-launch attachment resolution (RTSP
+/// connect and startup endpoint resolution) so shared discovery/probe lookups
+/// cannot starve a confirmed healthy launch's attachment.
+const MAX_CONCURRENT_STARTUP_ATTACHMENT_RESOLVERS: usize = 2;
 /// Separate bounded pool for established-session teardown `/cancel` hostname
 /// resolution so shared/startup/rollback/direct-cancel pressure cannot starve it.
 const MAX_CONCURRENT_ESTABLISHED_TEARDOWN_CANCEL_RESOLVERS: usize = 2;
@@ -275,6 +281,11 @@ fn resolver_limiter(admission: ResolverAdmission) -> &'static ResolverLimiter {
         ResolverAdmission::Shared => {
             static LIMITER: std::sync::OnceLock<ResolverLimiter> = std::sync::OnceLock::new();
             LIMITER.get_or_init(|| ResolverLimiter::new(MAX_CONCURRENT_RESOLVERS))
+        }
+        ResolverAdmission::StartupAttachment => {
+            static LIMITER: std::sync::OnceLock<ResolverLimiter> = std::sync::OnceLock::new();
+            LIMITER
+                .get_or_init(|| ResolverLimiter::new(MAX_CONCURRENT_STARTUP_ATTACHMENT_RESOLVERS))
         }
         ResolverAdmission::EstablishedTeardownCancel => {
             static LIMITER: std::sync::OnceLock<ResolverLimiter> = std::sync::OnceLock::new();
@@ -774,6 +785,7 @@ mod tests {
         let expected: SocketAddr = "127.0.0.1:47984".parse().unwrap();
         assert_eq!(direct, vec![expected]);
         for admission in [
+            ResolverAdmission::StartupAttachment,
             ResolverAdmission::EstablishedTeardownCancel,
             ResolverAdmission::StartupCancel,
             ResolverAdmission::DirectCancel,
@@ -788,16 +800,21 @@ mod tests {
     #[test]
     fn resolver_admission_uses_separate_bounded_pools() {
         let shared = resolver_limiter(ResolverAdmission::Shared);
+        let attachment = resolver_limiter(ResolverAdmission::StartupAttachment);
         let established = resolver_limiter(ResolverAdmission::EstablishedTeardownCancel);
         let startup = resolver_limiter(ResolverAdmission::StartupCancel);
         let direct = resolver_limiter(ResolverAdmission::DirectCancel);
-        assert!(!std::ptr::eq(shared, established));
-        assert!(!std::ptr::eq(shared, startup));
-        assert!(!std::ptr::eq(shared, direct));
-        assert!(!std::ptr::eq(established, startup));
-        assert!(!std::ptr::eq(established, direct));
-        assert!(!std::ptr::eq(startup, direct));
+        let pools = [shared, attachment, established, startup, direct];
+        for (i, a) in pools.iter().enumerate() {
+            for b in pools.iter().skip(i + 1) {
+                assert!(!std::ptr::eq(*a, *b));
+            }
+        }
         assert_eq!(shared.limit, MAX_CONCURRENT_RESOLVERS);
+        assert_eq!(
+            attachment.limit,
+            MAX_CONCURRENT_STARTUP_ATTACHMENT_RESOLVERS
+        );
         assert_eq!(
             established.limit,
             MAX_CONCURRENT_ESTABLISHED_TEARDOWN_CANCEL_RESOLVERS

@@ -64,7 +64,10 @@ While startup holds the per-cancellation-target startup lease
 bounded by **one shared 10 s deadline across all seven exchanges**, not a 10 s
 allowance per request (`STARTUP_RTSP_TIMEOUT`, enforced by
 `RtspClient::handshake` / `DeadlineStream`). Connect, request write, and the
-response reads for every request spend from that same deadline.
+response reads for every request spend from that same deadline. RTSP connection
+resolution and the post-handshake startup endpoint lookups use the isolated
+bounded startup-attachment resolver admission pool, so stuck shared discovery
+or probe lookups cannot fail a healthy confirmed launch's attachment.
 
 - **Why shared:** a host that slows each valid reply but stays under the old
   per-request 10 s timeout could otherwise stretch OPTIONS..PLAY to ~70 s while
@@ -76,7 +79,8 @@ response reads for every request spend from that same deadline.
   individually valid but their combined time exceeds 10 s, the handshake fails
   even though no request was malformed or hung. Because `/launch` already
   succeeded and confirmed a host session, startup cleanup then sends the
-  best-effort uniqueid-only `/cancel`, rolling back that confirmed launch.
+  best-effort host-wide `/cancel` (across any paired identity at the same host
+  + HTTPS port), rolling back that confirmed launch.
   There is no way to remove this cliff while keeping all three guarantees:
   (a) bounded startup admission, (b) a bounded handshake while the lease is
   held, and (c) no orphaned host session after a confirmed launch. Skipping

@@ -250,7 +250,12 @@ impl RtspClient {
         let mut packet = req.into_bytes();
         packet.extend_from_slice(body);
 
-        let stream = crate::discovery::connect_until(&self.host, self.port, deadline)?;
+        let stream = crate::discovery::connect_until_with_admission(
+            &self.host,
+            self.port,
+            deadline,
+            crate::discovery::ResolverAdmission::StartupAttachment,
+        )?;
         let mut stream = DeadlineStream {
             sock: stream,
             deadline,

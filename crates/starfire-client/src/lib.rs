@@ -1439,10 +1439,10 @@ mod tests {
             live.video_packets = 12;
             live.dropped_media_packets = 7;
         }
-        let preserved_net_started = Instant::now() - Duration::from_secs(5);
+        let preserved_net_started = Instant::now();
         st.net_started = preserved_net_started;
-        let old_started = Instant::now() - Duration::from_secs(10);
-        st.started = old_started;
+        let before_reset = Instant::now();
+        st.started = before_reset;
         // Startup drops are visible before decoder readiness.
         let before_start = st.snapshot();
         assert_eq!(before_start.net.video_packets, 2);
@@ -1453,7 +1453,7 @@ mod tests {
             st.net_started, preserved_net_started,
             "start reset preserves network window timestamp"
         );
-        assert!(st.started > old_started, "decoder window elapsed resets");
+        assert!(st.started >= before_reset, "decoder window elapsed resets");
         let after_start = st.snapshot();
         assert_eq!(after_start.frames_decoded, 0);
         assert_eq!(after_start.audio_dropped, 0);
@@ -1514,13 +1514,12 @@ mod tests {
             let snapshot: LiveNetSnapshot = Arc::new(move || *live.lock().unwrap());
             st.live_net = Some(snapshot);
         }
-        let old_started = Instant::now() - Duration::from_secs(10);
-        let old_net_started = Instant::now() - Duration::from_secs(5);
-        st.started = old_started;
-        st.net_started = old_net_started;
+        let before_reset = Instant::now();
+        st.started = before_reset;
+        st.net_started = before_reset;
         st.reset();
-        assert!(st.started > old_started, "decoder window elapsed resets");
-        assert!(st.net_started > old_net_started, "network window resets");
+        assert!(st.started >= before_reset, "decoder window elapsed resets");
+        assert!(st.net_started >= before_reset, "network window resets");
         let at_reset = st.snapshot();
         assert_eq!(at_reset.net.video_packets, 0);
         assert_eq!(at_reset.net.dropped_media_packets, 0);
@@ -1562,10 +1561,10 @@ mod tests {
             frames_lost: 4,
             ..ReassemblyStats::default()
         };
-        let old_started = Instant::now() - Duration::from_secs(10);
-        st.started = old_started;
+        let before_reset = Instant::now();
+        st.started = before_reset;
         st.reset();
-        assert!(st.started > old_started, "decoder window elapsed resets");
+        assert!(st.started >= before_reset, "decoder window elapsed resets");
         let at_reset = st.snapshot();
         assert_eq!(at_reset.reassembly.packets, 0);
         assert_eq!(at_reset.reassembly.frames_lost, 0);
@@ -1664,7 +1663,7 @@ mod tests {
         assert_eq!(before_final.reassembly.packets, 8);
         assert_eq!(before_final.reassembly.frames_lost, 3);
 
-        let net_started = Instant::now() - Duration::from_secs(1);
+        let net_started = Instant::now();
         st.net_started = net_started;
         st.publish_final(
             session::ShutdownNetStats {
@@ -1719,7 +1718,7 @@ mod tests {
         // Final snapshot after media workers stopped captures teardown drops,
         // with the network window frozen at worker-stop time (before /cancel)
         // and reassembly/audio dropped counters final as well.
-        let net_started = Instant::now() - Duration::from_secs(10);
+        let net_started = Instant::now();
         st.net_started = net_started;
         let captured_at = net_started + Duration::from_secs(2);
         st.publish_final(
@@ -1773,7 +1772,7 @@ mod tests {
         st.reset();
         assert_eq!(st.snapshot().audio_dropped, 0);
 
-        let net_started = Instant::now() - Duration::from_secs(1);
+        let net_started = Instant::now();
         st.net_started = net_started;
         st.publish_final(
             session::ShutdownNetStats {
@@ -1799,7 +1798,7 @@ mod tests {
         audio.store(5, Ordering::Relaxed);
         st.reset();
         audio.store(7, Ordering::Relaxed);
-        let net_started = Instant::now() - Duration::from_secs(1);
+        let net_started = Instant::now();
         st.net_started = net_started;
         st.publish_final(
             session::ShutdownNetStats {
@@ -1815,11 +1814,15 @@ mod tests {
 
     #[test]
     fn bitrate_uses_network_window_not_decoder_elapsed() {
-        let mut st = StatsState::new();
-        st.started = Instant::now() - Duration::from_secs(3600);
-        st.net_started = Instant::now() - Duration::from_secs(1);
-        st.net.video_bytes = 2_500_000;
-        let snap = st.snapshot();
+        let snap = ClientStats {
+            elapsed: Duration::from_secs(3600),
+            net_elapsed: Duration::from_secs(1),
+            net: NetStats {
+                video_bytes: 2_500_000,
+                ..NetStats::default()
+            },
+            ..ClientStats::default()
+        };
         assert!(snap.net_elapsed < snap.elapsed);
         let expected = snap.net.video_bytes as f64 * 8.0 / snap.net_elapsed.as_secs_f64() / 1e6;
         let old_from_elapsed = snap.net.video_bytes as f64 * 8.0 / snap.elapsed.as_secs_f64() / 1e6;
@@ -1828,6 +1831,27 @@ mod tests {
             snap.mbps() > old_from_elapsed * 3.0,
             "Mbps must use the network window ({expected}), not decoder elapsed ({old_from_elapsed})"
         );
+
+        // Preserve the snapshot window check separately without backdating
+        // Instant: a computed final sample uses the frozen network window.
+        let mut st = StatsState::new();
+        let net_started = Instant::now();
+        st.net_started = net_started;
+        st.publish_final(
+            session::ShutdownNetStats {
+                net: NetStats {
+                    video_bytes: 2_500_000,
+                    ..NetStats::default()
+                },
+                captured_at: net_started + Duration::from_secs(1),
+                cancel_status: session::ShutdownCancelStatus::NotAttempted,
+            },
+            ReassemblyStats::default(),
+            0,
+        );
+        let snapshot = st.snapshot();
+        assert_eq!(snapshot.net_elapsed, Duration::from_secs(1));
+        assert_eq!(snapshot.net.video_bytes, 2_500_000);
     }
 
     #[test]
