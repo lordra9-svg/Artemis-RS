@@ -118,14 +118,16 @@ pub(crate) fn connect_with_timeout(
 
 /// Which bounded resolver admission pool a hostname lookup uses.
 ///
-/// Managed startup attachment, direct paired-client HTTP/RTSP attachment,
-/// established teardown, startup/rollback cleanup, and direct timed cancels
-/// each get their own bounded pool so stuck shared probes/lookups or other
-/// classes cannot consume every slot and starve a healthy direct/startup
-/// workflow or established session teardown.
+/// Managed startup pre-launch (stale cancel / launch), managed post-confirmation
+/// startup attachment (RTSP connect / endpoint resolve), direct paired-client
+/// HTTP/RTSP attachment, established teardown, startup/rollback cleanup, and
+/// direct timed cancels each get their own bounded pool so stuck shared
+/// probes/lookups or other classes cannot consume every slot and starve a
+/// healthy direct/startup workflow or established session teardown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResolverAdmission {
     Shared,
+    StartupPreLaunch,
     StartupAttachment,
     DirectPaired,
     DirectRtsp,
@@ -179,31 +181,31 @@ pub(crate) fn connect_until_with_admission(
 /// Capacity acquisition waits only until the caller's overall deadline and
 /// maps expiry to `TimedOut`.
 ///
-/// Shared lifecycle lookups, managed startup attachment (startup RTSP connect
-/// and startup endpoint resolution), direct paired-client HTTP, standalone
-/// public `RtspClient` connect, established teardown `/cancel`,
-/// startup/rollback cleanup `/cancel`, and direct timed `/cancel` each use
-/// separate pools. Startup attachment has its own bounded slots so stuck shared
-/// probes/lookups cannot starve resolution after a confirmed launch; direct
-/// paired HTTP and standalone RTSP have isolated pools so shared probes cannot
-/// starve them either; and established session teardown has its own slots so
-/// stuck shared or other-class lookups cannot starve it. No class consumes
-/// another's slots, and total detached workers are bounded by the sum of all
-/// pool caps.
+/// Shared lifecycle lookups, managed startup pre-launch (stale cancel +
+/// `/launch`), managed post-confirmation startup attachment (RTSP connect and
+/// startup endpoint resolution), direct paired-client HTTP, standalone public
+/// `RtspClient` connect, established teardown `/cancel`, startup/rollback
+/// cleanup `/cancel`, and direct timed `/cancel` each use separate pools.
+/// Pre-launch and post-confirmation attachment have distinct pools so stalled
+/// managed pre-launch lookups on other targets cannot consume all attachment
+/// slots and fail a healthy confirmed launch after it is already running;
+/// direct paired HTTP, standalone RTSP, and cancels are isolated as well. No
+/// class consumes another's slots, and total detached workers are bounded by
+/// the sum of all pool caps.
 ///
 /// Tradeoff / residual: bounding detached workers turns stalls into admission
 /// contention within the affected pool. If all `MAX_CONCURRENT_RESOLVERS`
 /// shared lookups are stuck, a subsequent healthy shared hostname lookup can
 /// wait for a slot until its deadline and fail `TimedOut` without ever starting
-/// its resolver call. Startup attachment, direct paired/RTSP, established
-/// teardown, startup-cancel, and direct-cancel each have their own pools so
-/// shared or other-class stalls do not block them; if all slots in one of those
-/// pools are themselves stuck, another lookup in that same class can still time
-/// out the same way. A slot is released only when the blocking OS resolver call
-/// returns, and waiting for a slot never extends beyond the caller's overall
-/// deadline (so the connect timeline stays bounded). Direct IP literals bypass
-/// resolution entirely and take neither a slot nor any of this admission
-/// contention.
+/// its resolver call. Startup pre-launch/attachment, direct paired/RTSP,
+/// established teardown, startup-cancel, and direct-cancel each have their own
+/// pools so shared or other-class stalls do not block them; if all slots in one
+/// of those pools are themselves stuck, another lookup in that same class can
+/// still time out the same way. A slot is released only when the blocking OS
+/// resolver call returns, and waiting for a slot never extends beyond the
+/// caller's overall deadline (so the connect timeline stays bounded). Direct IP
+/// literals bypass resolution entirely and take neither a slot nor any of this
+/// admission contention.
 ///
 /// There is no low-risk cancellation or fairness fix with std-only blocking
 /// resolution: stalled workers cannot be preempted, the limiter cannot tell a
@@ -212,9 +214,14 @@ pub(crate) fn connect_until_with_admission(
 /// growth or let one blocking call exceed the caller's deadline. Callers that
 /// need guaranteed lookup progress should prefer IP literals where possible.
 const MAX_CONCURRENT_RESOLVERS: usize = 8;
-/// Separate bounded pool for managed startup attachment resolution (startup
-/// RTSP connect and endpoint resolution) so shared discovery/probe or standalone
-/// `RtspClient` lookups cannot starve a confirmed healthy launch's attachment.
+/// Separate bounded pool for managed startup pre-launch resolution
+/// (stale-session cancel + `/launch`) so those lookups cannot consume the
+/// post-confirmation attachment pool of another target.
+const MAX_CONCURRENT_STARTUP_PRELAUNCH_RESOLVERS: usize = 2;
+/// Separate bounded pool for managed post-confirmation startup attachment
+/// resolution (RTSP connect and endpoint resolution) so shared discovery/probe,
+/// standalone `RtspClient`, or other-target pre-launch lookups cannot starve a
+/// confirmed healthy launch's attachment.
 const MAX_CONCURRENT_STARTUP_ATTACHMENT_RESOLVERS: usize = 2;
 /// Separate bounded pool for direct paired-client ordinary host requests
 /// (launch/serverinfo/applist/resume/cancel), isolated from shared discovery
@@ -294,6 +301,10 @@ fn resolver_limiter(admission: ResolverAdmission) -> &'static ResolverLimiter {
         ResolverAdmission::Shared => {
             static LIMITER: std::sync::OnceLock<ResolverLimiter> = std::sync::OnceLock::new();
             LIMITER.get_or_init(|| ResolverLimiter::new(MAX_CONCURRENT_RESOLVERS))
+        }
+        ResolverAdmission::StartupPreLaunch => {
+            static LIMITER: std::sync::OnceLock<ResolverLimiter> = std::sync::OnceLock::new();
+            LIMITER.get_or_init(|| ResolverLimiter::new(MAX_CONCURRENT_STARTUP_PRELAUNCH_RESOLVERS))
         }
         ResolverAdmission::StartupAttachment => {
             static LIMITER: std::sync::OnceLock<ResolverLimiter> = std::sync::OnceLock::new();
@@ -806,6 +817,7 @@ mod tests {
         let expected: SocketAddr = "127.0.0.1:47984".parse().unwrap();
         assert_eq!(direct, vec![expected]);
         for admission in [
+            ResolverAdmission::StartupPreLaunch,
             ResolverAdmission::StartupAttachment,
             ResolverAdmission::DirectPaired,
             ResolverAdmission::DirectRtsp,
@@ -823,6 +835,7 @@ mod tests {
     #[test]
     fn resolver_admission_uses_separate_bounded_pools() {
         let shared = resolver_limiter(ResolverAdmission::Shared);
+        let prelaunch = resolver_limiter(ResolverAdmission::StartupPreLaunch);
         let attachment = resolver_limiter(ResolverAdmission::StartupAttachment);
         let paired = resolver_limiter(ResolverAdmission::DirectPaired);
         let rtsp = resolver_limiter(ResolverAdmission::DirectRtsp);
@@ -831,6 +844,7 @@ mod tests {
         let direct = resolver_limiter(ResolverAdmission::DirectCancel);
         let pools = [
             shared,
+            prelaunch,
             attachment,
             paired,
             rtsp,
@@ -844,6 +858,7 @@ mod tests {
             }
         }
         assert_eq!(shared.limit, MAX_CONCURRENT_RESOLVERS);
+        assert_eq!(prelaunch.limit, MAX_CONCURRENT_STARTUP_PRELAUNCH_RESOLVERS);
         assert_eq!(
             attachment.limit,
             MAX_CONCURRENT_STARTUP_ATTACHMENT_RESOLVERS

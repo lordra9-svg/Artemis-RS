@@ -109,6 +109,11 @@ const PING_INTERVAL: std::time::Duration = std::time::Duration::from_millis(200)
 const RECV_TICK: std::time::Duration = std::time::Duration::from_millis(50);
 /// Idle wake-up of the control thread (ENet keepalive / retransmit service).
 const CONTROL_TICK: std::time::Duration = std::time::Duration::from_millis(2);
+/// Maximum inbound control events serviced per pass before returning to the
+/// command-channel/Stop check and service tick. Prevents sustained inbound
+/// control traffic from starving `ControlCmd::Stop` while a failed startup is
+/// joining the control worker.
+const CONTROL_EVENTS_PER_PASS: usize = 32;
 /// Recycled datagram buffers kept for reuse.
 const POOL_LIMIT: usize = 1024;
 /// Overall timeout for best-effort host cancellation requests.
@@ -458,10 +463,11 @@ fn finish_unconfirmed_launch_failure(
 /// Connectivity recovery cannot distinguish the stale session from a new one,
 /// so the retry would be unsafe even though this call keeps the paired client's
 /// normal request deadline (cleanup/shutdown cancellation still uses
-/// `CANCEL_TIMEOUT`). Managed startup uses the isolated startup-attachment
-/// resolver pool so public paired-client lookups cannot starve pre-launch.
+/// `CANCEL_TIMEOUT`). Managed startup uses the isolated startup-pre-launch
+/// resolver pool so public paired-client lookups and other-target attachment
+/// lookups cannot starve pre-launch.
 fn clear_stale_session(client: &crate::launch::PairedClient) -> crate::Result<()> {
-    client.cancel_with_admission(crate::discovery::ResolverAdmission::StartupAttachment)
+    client.cancel_with_admission(crate::discovery::ResolverAdmission::StartupPreLaunch)
 }
 
 /// Preserve the launch error and, when the initial stale-session cancel could
@@ -1446,7 +1452,9 @@ fn control_loop(
         if stop {
             return;
         }
-        // Service ENet until it has nothing more for us.
+        // Service ENet until it has nothing more for us, capped so sustained
+        // inbound traffic cannot starve ControlCmd::Stop/teardown.
+        let mut events_this_pass = 0usize;
         loop {
             match control.poll() {
                 Ok(Some(ControlEvent::Disconnected)) => {
@@ -1459,7 +1467,12 @@ fn control_loop(
                         "the host closed the control channel".into(),
                     );
                 }
-                Ok(Some(_)) => {}
+                Ok(Some(_)) => {
+                    events_this_pass += 1;
+                    if events_this_pass >= CONTROL_EVENTS_PER_PASS {
+                        break;
+                    }
+                }
                 Ok(None) => break,
                 Err(e) => {
                     let reason = format!("control channel: {e}");
@@ -1589,7 +1602,7 @@ impl StreamSession {
         let session = match client.launch_attempt_with_admission(
             app_id,
             launch,
-            crate::discovery::ResolverAdmission::StartupAttachment,
+            crate::discovery::ResolverAdmission::StartupPreLaunch,
         ) {
             Ok(session) => {
                 // A confirmed launch may have created/replaced the host session

@@ -242,8 +242,8 @@ impl PairedClient {
 
     /// Like [`launch_attempt`](Self::launch_attempt), but selects the bounded
     /// resolver admission pool. Managed `StreamSession` startup passes the
-    /// isolated startup-attachment pool so public direct-paired lookups cannot
-    /// block pre-launch.
+    /// isolated startup-pre-launch pool so public direct-paired and other-target
+    /// attachment lookups cannot block pre-launch.
     pub(crate) fn launch_attempt_with_admission(
         &self,
         app_id: &str,
@@ -282,8 +282,9 @@ impl PairedClient {
     }
 
     /// `/cancel` with an explicit bounded resolver admission pool. Managed
-    /// startup stale-session cleanup uses `StartupAttachment` so public
-    /// direct-paired lookups cannot block pre-launch.
+    /// startup stale-session cleanup uses `StartupPreLaunch` so public
+    /// direct-paired and other-target attachment lookups cannot block
+    /// pre-launch.
     pub(crate) fn cancel_with_admission(&self, resolver: ResolverAdmission) -> crate::Result<()> {
         let path = format!("/cancel?uniqueid={}", self.uniqueid);
         let resp = self

@@ -750,6 +750,24 @@ fn vk_from_keycode(code: KeyCode) -> Option<u16> {
     })
 }
 
+/// Report the final host-cancel disposition without claiming the host stopped
+/// when it was not confirmed. NotSent is a definite pre-write non-send and
+/// requires host-side inspection/cleanup.
+fn report_host_cancel_status(stats: &ClientStats) {
+    use starfire_core::session::ShutdownCancelStatus;
+    match stats.host_cancel_status {
+        ShutdownCancelStatus::NotSent => eprintln!(
+            "[starfire] teardown: host /cancel was not sent (definite pre-write failure); host session may still be running — inspect/stop it on the host"
+        ),
+        ShutdownCancelStatus::Attempted => eprintln!(
+            "[starfire] teardown: host /cancel was attempted but host stop was not confirmed; inspect host if streaming continues"
+        ),
+        ShutdownCancelStatus::NotAttempted => eprintln!(
+            "[starfire] teardown: host /cancel was not attempted; host stop was not confirmed — inspect host if streaming continues"
+        ),
+    }
+}
+
 /// Headless mode: run the full pair → stream → reassemble → decode pipeline and
 /// report, with no window (so no input source and no present). Validates
 /// hardware decode over an SSH session where a GPU window can't be created.
@@ -770,7 +788,8 @@ fn run_headless(cfg: StarfireConfig) {
             break;
         }
     }
-    let _ = client.stop(); // tells the host to end the session before we exit
+    let final_stats = client.stop(); // tells the host to end the session before we exit
+    report_host_cancel_status(&final_stats);
 }
 
 // The process-wide allocator (crates/starfire-alloc). Declared here, in the
@@ -874,7 +893,8 @@ fn main() {
 
     // Tear the session down properly so the host stops streaming.
     if let Some(client) = app.client.take() {
-        let _ = client.stop();
+        let final_stats = client.stop();
+        report_host_cancel_status(&final_stats);
     }
 }
 

@@ -214,8 +214,11 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   teardown `/cancel`, startup/rollback cleanup `/cancel`, and direct timed
   `/cancel` each uses its own bounded resolver admission pool, separate from
   shared probes/lookups and from each other, so stuck shared or unrelated
-  lookups cannot starve a direct paired workflow, managed pre-launch/attachment
-  after a confirmed launch, or a healthy established teardown. Each pool is itself bounded (with
+  lookups cannot starve a direct paired workflow, managed pre-launch, attachment
+  after a confirmed launch, or a healthy established teardown. Managed
+  pre-launch and post-confirmation attachment deliberately use **separate**
+  bounded pools: pre-launch lookups for unrelated targets cannot fill the
+  attachment pool and force a confirmed healthy launch into rollback. Each pool is itself bounded (with
   the shared pool, total detached resolver workers remain capped); direct IP
   literals still bypass resolution and admission entirely, and the request's
   overall deadline and request-write reserve are unchanged.
