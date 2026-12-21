@@ -251,10 +251,13 @@ impl PairedClient {
         parse_session(&resp.body, rikey, rikey_id)
     }
 
-    /// `/cancel` — terminate the running session.
+    /// `/cancel` — terminate the running session. Both the HTTP status and the
+    /// response XML `status_code` are checked: Sunshine can return HTTP 200 with
+    /// `status_code=401` for an untrusted client.
     pub fn cancel(&self) -> crate::Result<()> {
-        self.get(&format!("/cancel?uniqueid={}", self.uniqueid))?;
-        Ok(())
+        let path = format!("/cancel?uniqueid={}", self.uniqueid);
+        let resp = self.get(&path)?;
+        parse_cancel_response(&path, &resp.body)
     }
 
     /// `/cancel` with one overall deadline covering connect, TLS handshake,
@@ -308,7 +311,7 @@ impl PairedClient {
                 format!("{path}: HTTP {}", resp.status),
             )));
         }
-        Ok(())
+        parse_cancel_response(&path, &resp.body).map_err(RequestFailure::possibly_sent)
     }
 }
 
@@ -348,6 +351,21 @@ fn launch_transport_failure(failure: RequestFailure) -> LaunchFailure {
     } else {
         LaunchFailure::Rejected(failure.into_error())
     }
+}
+
+/// Validate a `/cancel` response body's XML `status_code`. A non-200 status
+/// (for example HTTP 200 with XML status_code 401 for an untrusted client) means
+/// cancellation was not confirmed; malformed XML is also an error.
+fn parse_cancel_response(path: &str, body: &[u8]) -> crate::Result<()> {
+    let f = crate::xml::parse_flat(body)?;
+    if f.status_code != Some(200) {
+        return Err(crate::Error::Protocol(format!(
+            "{path}: status {:?} {}",
+            f.status_code,
+            f.status_message.as_deref().unwrap_or("")
+        )));
+    }
+    Ok(())
 }
 
 /// Classify a non-200 HTTP response to `/launch`. A 4xx is an explicit
@@ -516,6 +534,19 @@ mod tests {
             Err(LaunchFailure::Rejected(_)) => {}
             other => panic!("expected a definitive launch rejection, got {other:?}"),
         }
+    }
+
+    #[test]
+    fn cancel_response_xml_status_is_validated() {
+        assert!(parse_cancel_response("/cancel", br#"<root status_code="200"/>"#).is_ok());
+        let untrusted = parse_cancel_response(
+            "/cancel",
+            br#"<root status_code="401" status_message="Unauthorized"/>"#,
+        )
+        .expect_err("HTTP 200 with XML status 401 must not count as cancelled");
+        assert!(untrusted.to_string().contains("401"));
+        assert!(parse_cancel_response("/cancel", br#"<root/>"#).is_err());
+        assert!(parse_cancel_response("/cancel", b"<root").is_err());
     }
 
     #[test]

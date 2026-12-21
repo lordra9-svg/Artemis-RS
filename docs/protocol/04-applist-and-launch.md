@@ -87,14 +87,19 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
 
 - `GET .../cancel?...` to terminate the running session cleanly. Sent on quit and
   on unrecoverable error before teardown.
-- **Scope boundary:** `/cancel` identifies the client only by `uniqueid` and
-  destination host/HTTPS port; the protocol has no session or launch-attempt
-  token. Startup cleanup after a launch/start error therefore cannot be
-  distinguished from cancelling a successor session for the same paired identity.
-  `starfire-core` holds a process-local startup lease keyed by normalized host
-  (case-insensitive DNS name, canonical IP literal) + HTTPS port + `uniqueid` so
-  same-process attempts to the same cancellation target serialize across stale
-  cancel, launch, and cleanup; different hosts/ports or uniqueids do not block.
+- **Scope boundary:** Sunshine `/cancel` is host-wide — it terminates all
+  stream sessions / the running app without reading `uniqueid` — so the
+  protocol has no session or launch-attempt token and cancellation is scoped by
+  destination host/HTTPS port only. Startup cleanup after a launch/start error
+  therefore cannot be distinguished from cancelling a successor session for the
+  same host. `starfire-core` holds a process-local startup lease keyed by
+  normalized host (case-insensitive DNS name, canonical IP literal) + HTTPS port
+  only so same-process attempts to the same cancellation target serialize across
+  stale cancel, launch, and cleanup, including across different paired
+  identities; different hosts/ports do not block. Both the HTTP status and the
+  response XML `status_code` of `/cancel` are validated: Sunshine can return
+  HTTP 200 with `status_code=401` for an untrusted client, and non-200/malformed
+  XML counts as an unconfirmed cancellation rather than success.
 - **Startup lease hold bound and admission wait:** one attempt's bounded lease
   hold is 59 s worst case: stale `/cancel` + `/launch` each use the fixed 15 s
   overall mTLS request deadline (30 s), RTSP handshake uses a shared 10 s
@@ -111,12 +116,12 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   `/cancel` at most once. Retrying after a failed attempt (even a pre-write
   connect/TLS failure) is unsafe: once connectivity returns, another authorized
   caller outside the process-local lease may have started a session under the
-  same pairing, and a uniqueid-only `/cancel` cannot tell that successor from
-  the stale session. The failed attempt's error is kept and reported alongside a
+  same host, and a host-wide `/cancel` cannot tell that successor from the
+  stale session. The failed attempt's error is kept and reported alongside a
   later launch error instead of being retried.
 - **Residual:** another process (or code outside that process-local lease) using
-  the same paired identity and host/HTTPS port can still have its successor
-  session stopped by failed-start cleanup. Fixing that needs a host/protocol
+  the same host/HTTPS port can still have its successor session stopped by
+  failed-start cleanup. Fixing that needs a host/protocol
   change (an attempt/session-scoped cancel); the best-effort launch-error cleanup
   cancel remains.
 - **Cumulative launch-response deadline residual:** `/launch` uses one overall
@@ -124,7 +129,7 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   The small write reserve keeps a slow handshake from starving the request send,
   but if connect/TLS (or a stalled write) consumes most of the budget, a host
   that committed the launch may lack time to return its valid response. That
-  timeout is `Unconfirmed`, so startup cleanup sends the uniqueid-only `/cancel`
+  timeout is `Unconfirmed`, so startup cleanup sends the host-wide `/cancel`
   and can roll back the caller's own launch. The protocol provides no host
   response-time bound or session-scoped cancel token; carving a larger fixed
   response slice out of the same deadline would only move the cliff to slower
@@ -143,8 +148,8 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   200 response missing `sessionUrl0`). An `Unconfirmed` error is not proof
   that relaunching is safe: inspect host state (`/serverinfo` current game /
   `/resume`) and clean up the session before retrying. Because `/cancel`
-  identifies only `uniqueid`, cleanup can stop a successor session for the same
-  paired identity; serialize same-target attempts. Managed `StreamSession`
+  is host-wide, cleanup can stop a successor session for the same host;
+  serialize same-target attempts. Managed `StreamSession`
   start uses the same classification for startup cleanup (guard armed across
   launch, disarmed only on `Rejected` or success).
 - **Teardown cancel single attempt, abandonment, and non-send reporting:**
@@ -164,7 +169,7 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   timeout records final `NotAttempted` abandonment, releases ownership if
   current, and never retries on later `shutdown`/`Drop`; this trades a
   possibly orphaned host session under contended-lease contention for never
-  risking a deferred uniqueid-only cancel against an outside caller's
+  risking a deferred host-wide cancel against an outside caller's
   replacement. The client publishes `ClientStats::host_cancel_status` only
   after fully dropping the session, so the final teardown decision is complete
   before it is visible (final counters are still published before cancellation).
@@ -172,7 +177,7 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   contended same-target startup lease and the holder exits without registering
   an owner, an outside caller can replace the host session during that bounded
   wait; local owner-generation checks cannot observe the outside replacement and
-  the subsequent first uniqueid-only `/cancel` can stop it. The bounded wait is
+  the subsequent first host-wide `/cancel` can stop it. The bounded wait is
   kept because abandoning whenever the lease is briefly held would permanently
   lose the live owner's cancel; eliminating this race requires a host
   session/attempt token.
@@ -194,8 +199,13 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   `/cancel` is attempted but not confirmed (for example a pre-write resolver
   failure), the returned error carries `session::STARTUP_ROLLBACK_FAILED_MARKER`,
   detectable with `session::is_startup_rollback_failed`; the host session may
-  still be running and must be reconciled. Successful rollback and Rejected
-  paths preserve the original error without either marker.
+  still be running and must be reconciled. If a queued start had an incumbent
+  owner that disappeared before it acquired the lease, stale-session cleanup
+  stays skipped (no blind cancel), and a resulting launch failure is marked with
+  `session::STALE_CLEANUP_SKIPPED_AFTER_ABANDONED_MARKER`, detectable with
+  `session::is_stale_cleanup_skipped_after_abandoned`, so the caller can
+  reconcile host state and retry. Successful rollback and Rejected paths with no
+  such history preserve the original error without these markers.
 - **Cancel resolver pool isolation:** hostname resolution for established
   session teardown `/cancel`, startup/rollback cleanup `/cancel`, and direct
   timed `/cancel` each uses its own bounded resolver admission pool, separate

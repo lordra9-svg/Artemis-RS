@@ -251,13 +251,13 @@ impl EventShared {
 /// `/cancel` is surfaced in the returned error; Drop remains the RAII fallback
 /// for panic/unwind (where no error value can be decorated).
 ///
-/// The protocol's `/cancel` identifies only `uniqueid` (and the destination
-/// host/HTTPS port), with no attempt or session token, so this cleanup cancel
-/// cannot be distinguished from cancelling a successor session for the same
-/// paired identity. The lease below only serializes same-target attempts inside
-/// this process; another process (or code outside this lease) can still have
-/// its session stopped by this cleanup. Removing the guard is not safe without
-/// a host/protocol change.
+/// Sunshine `/cancel` is host-wide (and destination host/HTTPS port scoped),
+/// with no attempt or session token, so this cleanup cancel cannot be
+/// distinguished from cancelling a successor session for the same host. The
+/// lease below only serializes same-target attempts inside this process;
+/// another process (or code outside this lease) can still have its session
+/// stopped by this cleanup. Removing the guard is not safe without a
+/// host/protocol change.
 struct StartupCancel<'a> {
     client: &'a crate::launch::PairedClient,
     key: &'a StartupLeaseKey,
@@ -346,6 +346,42 @@ fn with_unconfirmed_rollback_skipped_context(error: crate::Error) -> crate::Erro
     ))
 }
 
+/// Stable marker embedded in managed [`StreamSession::start`] errors when an
+/// incumbent owner existed before/during the wait, then disappeared before this
+/// queued start acquired the lease, so stale-session cleanup was skipped. A
+/// launch refusal may mean the old host app/session is still running. Prefer
+/// [`is_stale_cleanup_skipped_after_abandoned`] over parsing error text.
+pub const STALE_CLEANUP_SKIPPED_AFTER_ABANDONED_MARKER: &str =
+    "stale-session cleanup skipped after incumbent owner disappeared; host may still be running an old session";
+
+/// Whether a managed [`StreamSession::start`] error reports that stale-session
+/// cleanup was skipped after a previously registered incumbent owner
+/// disappeared (abandoned/timeout). Inspect/reconcile host state
+/// (`/serverinfo` current game or `/resume`) and retry if appropriate.
+pub fn is_stale_cleanup_skipped_after_abandoned(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::Protocol(message) if message.contains(STALE_CLEANUP_SKIPPED_AFTER_ABANDONED_MARKER)
+    )
+}
+
+fn with_stale_cleanup_skipped_after_abandoned_context(error: crate::Error) -> crate::Error {
+    crate::Error::Protocol(format!(
+        "{error}; {STALE_CLEANUP_SKIPPED_AFTER_ABANDONED_MARKER}; reconcile host state (/serverinfo current game or /resume) before retrying"
+    ))
+}
+
+/// Whether a stale-cleanup skip happened specifically because an incumbent
+/// owner existed before/during the lease wait and then disappeared before this
+/// start acquired the lease (abandoned incumbent). A live incumbent or a fresh
+/// target does not set this marker.
+fn stale_cleanup_skipped_after_abandoned(
+    key: &StartupLeaseKey,
+    owner_before_wait: Option<u64>,
+) -> bool {
+    owner_before_wait.is_some() && SessionOwner::current_generation(key).is_none()
+}
+
 /// Stable marker embedded in managed [`StreamSession::start`] errors when a
 /// startup rollback `/cancel` was attempted but not confirmed. The host session
 /// may still be running; callers should reconcile host state before retrying.
@@ -387,10 +423,10 @@ fn finish_startup_rollback(
 
 /// Send the initial stale-session `/cancel` before launch at most once and
 /// keep any failure so a later launch error reports it. No retry is attempted:
-/// the protocol's `/cancel` identifies only `uniqueid` (no attempt or session
-/// token), so if the first attempt fails before connecting and another
-/// authorized caller outside this process starts a session for the same paired
-/// identity before a retry connects, the retry would cancel that successor.
+/// Sunshine `/cancel` is host-wide (no attempt or session token), so if the
+/// first attempt fails before connecting and another authorized caller outside
+/// this process starts a session for the same host before a retry connects, the
+/// retry would cancel that successor.
 /// Connectivity recovery cannot distinguish the stale session from a new one,
 /// so the retry would be unsafe even though this call keeps the paired client's
 /// normal request deadline (cleanup/shutdown cancellation still uses
@@ -440,18 +476,20 @@ fn normalize_cancel_host(host: &str) -> String {
         .to_string()
 }
 
-/// Cancellation destination + paired identity used to scope the startup lease.
+/// Cancellation destination (normalized host + HTTPS port) used to scope the
+/// startup lease and session ownership. Sunshine `/cancel` is host-wide (it
+/// terminates all stream sessions / the running app without reading
+/// `uniqueid`), so different paired identities at the same destination share
+/// cancellation scope; different hosts or HTTPS ports remain independent.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 struct StartupLeaseKey {
-    uniqueid: String,
     host: String,
     https_port: u16,
 }
 
 impl StartupLeaseKey {
-    fn new(uniqueid: &str, host: &str, https_port: u16) -> Self {
+    fn new(host: &str, https_port: u16) -> Self {
         Self {
-            uniqueid: uniqueid.to_string(),
             host: normalize_cancel_host(host),
             https_port,
         }
@@ -474,16 +512,16 @@ fn startup_leases() -> &'static (
     })
 }
 
-/// Process-wide lease per paired-client cancellation target covering initial
-/// stale cancel, launch, and startup cleanup. `/cancel` is sent to the paired
-/// client's host + HTTPS port and identifies the client by `uniqueid`, so the
-/// lease is keyed by normalized host + HTTPS port + uniqueid: attempts for the
-/// same destination and identity serialize, while the same uniqueid against a
-/// different host/port does not block.
+/// Process-wide lease per host cancellation target covering initial stale
+/// cancel, launch, and startup cleanup. Sunshine `/cancel` is host-wide (it
+/// terminates all stream sessions / the running app without reading
+/// `uniqueid`), so the lease is keyed by normalized host + HTTPS port only:
+/// attempts for the same destination serialize even across different paired
+/// identities, while different hosts/HTTPS ports do not block.
 ///
 /// Residual: this lease is process-local and the protocol has no attempt or
-/// session token for `/cancel`; another process using the same paired identity
-/// and target can still have a successor session cancelled by startup cleanup.
+/// session token for `/cancel`; another process using the same host/HTTPS port
+/// can still have a successor session cancelled by startup cleanup.
 struct StartupLeaseGuard {
     key: StartupLeaseKey,
 }
@@ -550,12 +588,14 @@ impl Drop for StartupLeaseGuard {
     }
 }
 
-/// Latest successfully started session for one cancellation target. `/cancel`
-/// identifies only `uniqueid` and the destination host/HTTPS port, so an old
-/// handle must not send teardown cancellation after a newer session has become
-/// the owner of that target. Generation updates are short critical sections;
-/// callbacks and network requests run outside the map lock. Dropping the guard
-/// removes it only if no newer owner has replaced it.
+/// Latest successfully started session for one host cancellation target.
+/// Sunshine `/cancel` is host-wide (it terminates all stream sessions / the
+/// running app without reading `uniqueid`), so an old handle must not send
+/// teardown cancellation after a newer session has become the owner of that
+/// host + HTTPS port target, even with a different paired identity. Generation
+/// updates are short critical sections; callbacks and network requests run
+/// outside the map lock. Dropping the guard removes it only if no newer owner
+/// has replaced it.
 struct SessionOwner {
     key: StartupLeaseKey,
     generation: u64,
@@ -981,12 +1021,12 @@ impl NetStatsHandle {
 
 /// Outcome of best-effort host `/cancel` during `StreamSession` teardown.
 ///
-/// The protocol's `/cancel` identifies only `uniqueid` (and destination
-/// host/HTTPS port), with no attempt or session token. Teardown therefore
-/// makes at most one `/cancel` attempt per session and does not automatically
-/// retry a deferred teardown cancel across later `shutdown`/`Drop`: local
-/// owner generations only see same-process replacements, and a retry could
-/// cancel a successor session started by another caller for the same pairing.
+/// Sunshine `/cancel` is host-wide (destination host/HTTPS port) with no
+/// attempt or session token. Teardown therefore makes at most one `/cancel`
+/// attempt per session and does not automatically retry a deferred teardown
+/// cancel across later `shutdown`/`Drop`: local owner generations only see
+/// same-process replacements, and a retry could cancel a successor session
+/// started by another caller for the same host.
 /// A definite pre-write non-send is reported as `NotSent`; a lease-wait
 /// timeout abandons teardown cancellation with final status `NotAttempted`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
@@ -1444,9 +1484,11 @@ impl StreamSession {
     /// rollback `/cancel` is skipped to protect the incumbent and the returned
     /// error is marked for [`is_unconfirmed_launch_rollback_skipped`]; if an
     /// armed startup rollback `/cancel` fails, the returned error is marked for
-    /// [`is_startup_rollback_failed`]. In either case callers must reconcile
-    /// host session state (`/serverinfo` current game or `/resume`) before
-    /// retrying.
+    /// [`is_startup_rollback_failed`]; if an incumbent owner disappeared during
+    /// the lease wait so stale cleanup was skipped, a launch failure is marked
+    /// for [`is_stale_cleanup_skipped_after_abandoned`]. In each case callers
+    /// must reconcile host session state (`/serverinfo` current game or
+    /// `/resume`) before retrying.
     pub fn start(
         client: crate::launch::PairedClient,
         host: &str,
@@ -1462,18 +1504,20 @@ impl StreamSession {
 
         let mut claim = SessionClaim::acquire(events.shared.clone())?;
         // Hold the per-cancellation-target startup lease across stale cancel,
-        // launch, and cleanup: cleanup `/cancel` is sent to the client's host +
-        // HTTPS port and identifies it only by uniqueid, so another attempt to
-        // the same target must not race a successor session. Attempts for a
-        // different cancellation target do not block each other.
+        // launch, and cleanup: Sunshine `/cancel` is host-wide for the client's
+        // host + HTTPS port, so another attempt to the same target (regardless
+        // of paired identity/uniqueid) must not race a successor session.
+        // Attempts for a different host/HTTPS port do not block each other.
         let (cancel_host, cancel_port) = client.cancel_target();
-        let cancel_key = StartupLeaseKey::new(client.unique_id(), cancel_host, cancel_port);
+        let cancel_key = StartupLeaseKey::new(cancel_host, cancel_port);
         // Capture the local owner generation before waiting for the lease so a
         // queued start can detect an owner registered by an earlier start while
         // it waited (that earlier start registers ownership before releasing
         // the lease).
         let owner_before_wait = SessionOwner::current_generation(&cancel_key);
         let lease = StartupLeaseGuard::acquire(cancel_key.clone())?;
+        let stale_cleanup_abandoned =
+            stale_cleanup_skipped_after_abandoned(&cancel_key, owner_before_wait);
 
         // Clear any stale session first (e.g. a prior client that didn't tear
         // down cleanly) so launch doesn't 400 with "app already running". A
@@ -1481,11 +1525,11 @@ impl StreamSession {
         // the lease, skip this when a local owner already exists or was
         // registered while this start queued: otherwise a queued start could
         // cancel the incumbent's live session before its own launch is refused.
-        // Send at most one attempt: uniqueid-only `/cancel` has no
-        // attempt/session token, so retrying after a connectivity failure could
-        // cancel a successor launched by an outside caller once connectivity
-        // returns. Keep any failure so a later launch error reports both
-        // instead of hiding why the stale session was not cleared.
+        // Send at most one attempt: host-wide `/cancel` has no attempt/session
+        // token, so retrying after a connectivity failure could cancel a
+        // successor launched by an outside caller once connectivity returns.
+        // Keep any failure so a later launch error reports both instead of
+        // hiding why the stale session was not cleared.
         let stale_cancel = if startup_may_clear_stale_session(&cancel_key, owner_before_wait) {
             clear_stale_session(&client)
         } else {
@@ -1509,6 +1553,11 @@ impl StreamSession {
             Err(failure) => {
                 let rejected = matches!(&failure, LaunchFailure::Rejected(_));
                 let err = with_stale_cancel_context(failure.into_error(), &stale_cancel);
+                let err = if stale_cleanup_abandoned {
+                    with_stale_cleanup_skipped_after_abandoned_context(err)
+                } else {
+                    err
+                };
                 if rejected {
                     startup_cancel.disarm();
                     return Err(err);
@@ -1776,9 +1825,9 @@ impl StreamSession {
     /// contended same-target lease and its holder exits without registering an
     /// owner, local ownership can still be current after acquisition, while an
     /// outside caller may have replaced the host session during the wait. A
-    /// uniqueid-only `/cancel` cannot distinguish that replacement and could
-    /// stop it. The bounded wait is kept because abandoning whenever the lease
-    /// is briefly held would permanently lose the live owner's cancel; closing
+    /// host-wide `/cancel` cannot distinguish that replacement and could stop
+    /// it. The bounded wait is kept because abandoning whenever the lease is
+    /// briefly held would permanently lose the live owner's cancel; closing
     /// this race needs a host session/attempt token.
     fn cancel_host(&mut self) -> bool {
         self.cancel_host_with_lease_timeout(CANCEL_LEASE_WAIT_TIMEOUT, || {})
@@ -1879,7 +1928,7 @@ impl StreamSession {
     /// teardown. Teardown makes at most one `/cancel` attempt per session,
     /// including a definite pre-write non-send (reported as
     /// `ShutdownCancelStatus::NotSent` in the returned and cached sample); it
-    /// is not retried on later shutdown or `Drop` because the uniqueid-only
+    /// is not retried on later shutdown or `Drop` because the host-wide
     /// `/cancel` could otherwise stop a successor session outside this
     /// process's owner tracking. A lease-wait timeout records final
     /// `NotAttempted` abandonment with no later attempt. Repeated shutdown
@@ -2716,19 +2765,21 @@ mod tests {
         drop(retry);
     }
 
-    fn lease_key(uniqueid: &str, host: &str, port: u16) -> StartupLeaseKey {
-        StartupLeaseKey::new(uniqueid, host, port)
+    fn lease_key(_uniqueid: &str, host: &str, port: u16) -> StartupLeaseKey {
+        StartupLeaseKey::new(host, port)
     }
 
     #[test]
-    fn startup_lease_serializes_same_uniqueid() {
-        let key = lease_key("unit-test-startup-lease-id", "192.0.2.10", 47984);
-        let first = StartupLeaseGuard::acquire(key.clone()).expect("first startup lease");
+    fn startup_lease_serializes_same_host_and_port_across_uniqueids() {
+        let key = lease_key("first-client", "192.0.2.10", 47984);
+        let other_identity_key = lease_key("second-client", "192.0.2.10", 47984);
+        assert_eq!(key, other_identity_key);
+        let first = StartupLeaseGuard::acquire(key).expect("first startup lease");
         let (started_tx, started_rx) = mpsc::channel();
         let (ready_tx, ready_rx) = mpsc::channel();
         let waiter = std::thread::spawn(move || {
             let mut started_tx = Some(started_tx);
-            let second = StartupLeaseGuard::acquire_with(key, || {
+            let second = StartupLeaseGuard::acquire_with(other_identity_key, || {
                 if let Some(tx) = started_tx.take() {
                     let _ = tx.send(());
                 }
@@ -2752,7 +2803,7 @@ mod tests {
     }
 
     #[test]
-    fn startup_lease_allows_same_uniqueid_for_different_cancel_targets() {
+    fn startup_lease_allows_different_hosts_or_ports() {
         let first = StartupLeaseGuard::acquire(lease_key("same-id", "alpha.example", 47984))
             .expect("first startup lease");
         let (ready_tx, ready_rx) = mpsc::channel();
@@ -2770,10 +2821,7 @@ mod tests {
         let acquired = ready_rx.recv_timeout(Duration::from_secs(2)).is_ok();
         drop(first);
         waiter.join().unwrap();
-        assert!(
-            acquired,
-            "same uniqueid on a different host or HTTPS port must not block"
-        );
+        assert!(acquired, "a different host or HTTPS port must not block");
     }
 
     #[test]
@@ -2844,7 +2892,7 @@ mod tests {
 
     #[test]
     fn queued_second_start_skips_stale_cancel_for_incumbent_live_session() {
-        let key = lease_key("queued-stale-cancel-owner-id", "127.0.0.1", 0);
+        let key = lease_key("queued-stale-cancel-owner-id", "127.0.0.101", 0);
         let first_lease = StartupLeaseGuard::acquire(key.clone()).expect("first startup lease");
         let (waiting_tx, waiting_rx) = mpsc::channel();
         let (result_tx, result_rx) = mpsc::channel();
@@ -2868,7 +2916,7 @@ mod tests {
                 https,
                 &waiter_key.host,
                 waiter_key.https_port,
-                &waiter_key.uniqueid,
+                "queued-stale-cancel-client",
             );
             let stale_ok = if startup_may_clear_stale_session(&waiter_key, owner_before_wait) {
                 clear_stale_session(&client).is_ok()
@@ -2904,13 +2952,17 @@ mod tests {
 
     #[test]
     fn startup_cancel_gates_unconfirmed_but_allows_confirmed_launch_rollback() {
-        let key = lease_key("startup-cancel-incumbent-owner-id", "127.0.0.1", 0);
+        let key = lease_key("startup-cancel-incumbent-owner-id", "127.0.0.102", 0);
         let identity =
             crate::pairing::ClientIdentity::generate("starfire-startup-cancel-test").unwrap();
         let https =
             crate::https::HttpsClient::new(&identity.cert_pem, &identity.key_pem, None).unwrap();
-        let client =
-            crate::launch::PairedClient::new(https, &key.host, key.https_port, &key.uniqueid);
+        let client = crate::launch::PairedClient::new(
+            https,
+            &key.host,
+            key.https_port,
+            "startup-cancel-client",
+        );
         let incumbent = SessionOwner::register(key.clone());
         let guard = StartupCancel::new(&client, &key, None);
         assert!(
@@ -2978,17 +3030,55 @@ mod tests {
         let refusal = crate::Error::Protocol("launch failed: status 400".into());
         assert!(!is_unconfirmed_launch_rollback_skipped(&refusal));
         assert!(!is_startup_rollback_failed(&refusal));
+        assert!(!is_stale_cleanup_skipped_after_abandoned(&refusal));
+    }
+
+    #[test]
+    fn abandoned_incumbent_stale_cleanup_skip_is_marked() {
+        let key = lease_key("abandoned-incumbent-owner-id", "127.0.0.104", 0);
+        let incumbent = SessionOwner::register(key.clone());
+        let owner_before_wait = SessionOwner::current_generation(&key);
+        assert!(owner_before_wait.is_some());
+        assert!(
+            !stale_cleanup_skipped_after_abandoned(&key, owner_before_wait),
+            "a live incumbent is not the abandoned-disappearance case"
+        );
+        drop(incumbent);
+        assert!(SessionOwner::current_generation(&key).is_none());
+        assert!(
+            !startup_may_clear_stale_session(&key, owner_before_wait),
+            "protect against blind stale cancel even after incumbent disappears"
+        );
+        assert!(stale_cleanup_skipped_after_abandoned(
+            &key,
+            owner_before_wait
+        ));
+        let base = crate::Error::Protocol("launch failed: status 400".into());
+        let marked = with_stale_cleanup_skipped_after_abandoned_context(base);
+        assert!(is_stale_cleanup_skipped_after_abandoned(&marked));
+        let text = marked.to_string();
+        assert!(text.contains("launch failed: status 400"));
+        assert!(text.contains(STALE_CLEANUP_SKIPPED_AFTER_ABANDONED_MARKER));
+        assert!(text.contains("/serverinfo") && text.contains("/resume"));
+        assert!(!is_stale_cleanup_skipped_after_abandoned(
+            &crate::Error::Protocol("launch rejected".into())
+        ));
+        assert!(!stale_cleanup_skipped_after_abandoned(&key, None));
     }
 
     #[test]
     fn startup_rollback_failure_is_surfaced_in_error() {
-        let key = lease_key("startup-rollback-failed-id", "127.0.0.1", 0);
+        let key = lease_key("startup-rollback-failed-id", "127.0.0.103", 0);
         let identity =
             crate::pairing::ClientIdentity::generate("starfire-startup-rollback-test").unwrap();
         let https =
             crate::https::HttpsClient::new(&identity.cert_pem, &identity.key_pem, None).unwrap();
-        let client =
-            crate::launch::PairedClient::new(https, &key.host, key.https_port, &key.uniqueid);
+        let client = crate::launch::PairedClient::new(
+            https,
+            &key.host,
+            key.https_port,
+            "startup-rollback-client",
+        );
         let mut guard = StartupCancel::new(&client, &key, None);
         guard.confirm_launch();
         let base = crate::Error::Protocol("rtsp handshake failed".into());
@@ -3059,8 +3149,8 @@ mod tests {
 
     fn session_for_shutdown_test() -> StreamSession {
         static NEXT_ID: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
-        let uniqueid = format!("shutdown-test-{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
-        session_for_shutdown_test_with_key(lease_key(&uniqueid, "127.0.0.1", 0))
+        let host = format!("127.0.1.{}", NEXT_ID.fetch_add(1, Ordering::Relaxed));
+        session_for_shutdown_test_with_key(lease_key("unused", &host, 0))
     }
 
     fn session_for_shutdown_test_with_key(key: StartupLeaseKey) -> StreamSession {
@@ -3068,8 +3158,12 @@ mod tests {
         let https =
             crate::https::HttpsClient::new(&identity.cert_pem, &identity.key_pem, None).unwrap();
         // Port 0 fails connect immediately without touching a real host service.
-        let client =
-            crate::launch::PairedClient::new(https, &key.host, key.https_port, &key.uniqueid);
+        let client = crate::launch::PairedClient::new(
+            https,
+            &key.host,
+            key.https_port,
+            "shutdown-test-client",
+        );
         let (cmd_tx, _cmd_rx) = mpsc::channel::<ControlCmd>();
         let (events_tx, _events_rx) = event_channel();
         let claim = SessionClaim::acquire(events_tx.shared.clone()).unwrap();
@@ -3209,7 +3303,11 @@ mod tests {
 
     #[test]
     fn pre_write_cancel_non_send_is_recorded_once_without_retry() {
-        let key = lease_key("shutdown-cancel-nonsend-single-attempt-id", "127.0.0.1", 0);
+        let key = lease_key(
+            "shutdown-cancel-nonsend-single-attempt-id",
+            "127.0.0.111",
+            0,
+        );
         let mut sess = session_for_shutdown_test_with_key(key.clone());
         assert!(
             !sess.cancel_host_with_attempt(CANCEL_LEASE_WAIT_TIMEOUT, || {}, |_| false),
@@ -3243,7 +3341,7 @@ mod tests {
 
     #[test]
     fn uncertain_cancel_failure_marks_attempted_and_releases_ownership() {
-        let key = lease_key("shutdown-cancel-uncertain-id", "127.0.0.1", 0);
+        let key = lease_key("shutdown-cancel-uncertain-id", "127.0.0.112", 0);
         let mut sess = session_for_shutdown_test_with_key(key.clone());
         assert!(
             sess.cancel_host_with_attempt(CANCEL_LEASE_WAIT_TIMEOUT, || {}, |_| true),
@@ -3262,7 +3360,7 @@ mod tests {
 
     #[test]
     fn superseded_owner_skips_cancel_and_drop_leaves_replacement() {
-        let key = lease_key("shutdown-superseded-id", "127.0.0.1", 0);
+        let key = lease_key("shutdown-superseded-id", "127.0.0.113", 0);
         let mut old = session_for_shutdown_test_with_key(key.clone());
         assert!(old.owner.is_current());
         let replacement = SessionOwner::register(key.clone());
@@ -3290,7 +3388,7 @@ mod tests {
 
     #[test]
     fn shutdown_callback_replacement_owner_skips_stale_cancel_without_deadlock() {
-        let key = lease_key("shutdown-callback-replacement-id", "127.0.0.1", 0);
+        let key = lease_key("shutdown-callback-replacement-id", "127.0.0.114", 0);
         let mut old = session_for_shutdown_test_with_key(key.clone());
         let (done_tx, done_rx) = mpsc::channel();
         let thread_key = key.clone();
@@ -3343,7 +3441,7 @@ mod tests {
 
     #[test]
     fn current_owner_waits_out_transient_lease_and_cancels() {
-        let key = lease_key("shutdown-transient-lease-id", "127.0.0.1", 0);
+        let key = lease_key("shutdown-transient-lease-id", "127.0.0.115", 0);
         let mut sess = session_for_shutdown_test_with_key(key.clone());
         let transient = StartupLeaseGuard::acquire(key.clone()).expect("transient lease");
         let (release_tx, release_rx) = mpsc::channel();
@@ -3379,7 +3477,7 @@ mod tests {
 
     #[test]
     fn superseded_owner_skips_without_blocking_on_held_lease() {
-        let key = lease_key("shutdown-superseded-held-lease-id", "127.0.0.1", 0);
+        let key = lease_key("shutdown-superseded-held-lease-id", "127.0.0.116", 0);
         let mut old = session_for_shutdown_test_with_key(key.clone());
         let replacement = SessionOwner::register(key.clone());
         let held = StartupLeaseGuard::acquire(key.clone()).expect("held lease");
@@ -3409,7 +3507,7 @@ mod tests {
 
     #[test]
     fn current_owner_superseded_while_waiting_skips_cancel() {
-        let key = lease_key("shutdown-wait-superseded-id", "127.0.0.1", 0);
+        let key = lease_key("shutdown-wait-superseded-id", "127.0.0.117", 0);
         let old = session_for_shutdown_test_with_key(key.clone());
         let transient = StartupLeaseGuard::acquire(key.clone()).expect("transient lease");
         let (wait_tx, wait_rx) = mpsc::channel();
@@ -3448,7 +3546,7 @@ mod tests {
 
     #[test]
     fn cancel_wait_timeout_abandons_and_releases_without_retry() {
-        let key = lease_key("shutdown-cancel-abandon-id", "127.0.0.1", 0);
+        let key = lease_key("shutdown-cancel-abandon-id", "127.0.0.118", 0);
         let mut sess = session_for_shutdown_test_with_key(key.clone());
         let busy = StartupLeaseGuard::acquire(key.clone()).expect("busy lease");
         let attempted = sess.cancel_host_with_lease_timeout(Duration::from_millis(20), || {});
