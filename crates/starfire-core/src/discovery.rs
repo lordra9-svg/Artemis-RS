@@ -118,11 +118,12 @@ pub(crate) fn connect_with_timeout(
 
 /// Which bounded resolver admission pool a hostname lookup uses.
 ///
-/// Admitted-launch attachment (RTSP connect + startup endpoint resolution),
-/// established teardown, startup/rollback cleanup, and direct timed cancels
-/// each get their own bounded pool so stuck shared probes/lookups or other
-/// cancel classes cannot consume every slot and starve a healthy attachment or
-/// established session teardown.
+/// Managed admitted-launch attachment (startup RTSP connect + startup endpoint
+/// resolution), established teardown, startup/rollback cleanup, and direct
+/// timed cancels each get their own bounded pool so stuck shared probes/lookups
+/// (including standalone public RtspClient connections) or other cancel classes
+/// cannot consume every slot and starve a healthy attachment or established
+/// session teardown.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum ResolverAdmission {
     Shared,
@@ -177,11 +178,12 @@ pub(crate) fn connect_until_with_admission(
 /// Capacity acquisition waits only until the caller's overall deadline and
 /// maps expiry to `TimedOut`.
 ///
-/// Shared lifecycle lookups, admitted-launch attachment (RTSP connect and
-/// startup endpoint resolution), established teardown `/cancel`,
+/// Shared lifecycle lookups, managed admitted-launch attachment (startup RTSP
+/// connect and startup endpoint resolution), established teardown `/cancel`,
 /// startup/rollback cleanup `/cancel`, and direct timed `/cancel` each use
 /// separate pools. Startup attachment has its own bounded slots so stuck shared
-/// probes/lookups cannot starve resolution after a confirmed launch, and
+/// probes/lookups (including standalone public `RtspClient`) cannot starve
+/// resolution after a confirmed launch, and
 /// established session teardown has its own slots so stuck shared or other
 /// cancel-class lookups cannot starve it; no class consumes another's slots.
 /// Total detached workers are bounded by the sum of all pool caps.
@@ -206,9 +208,9 @@ pub(crate) fn connect_until_with_admission(
 /// growth or let one blocking call exceed the caller's deadline. Callers that
 /// need guaranteed lookup progress should prefer IP literals where possible.
 const MAX_CONCURRENT_RESOLVERS: usize = 8;
-/// Separate bounded pool for admitted-launch attachment resolution (RTSP
-/// connect and startup endpoint resolution) so shared discovery/probe lookups
-/// cannot starve a confirmed healthy launch's attachment.
+/// Separate bounded pool for managed startup attachment resolution (startup
+/// RTSP connect and endpoint resolution) so shared discovery/probe or standalone
+/// `RtspClient` lookups cannot starve a confirmed healthy launch's attachment.
 const MAX_CONCURRENT_STARTUP_ATTACHMENT_RESOLVERS: usize = 2;
 /// Separate bounded pool for established-session teardown `/cancel` hostname
 /// resolution so shared/startup/rollback/direct-cancel pressure cannot starve it.

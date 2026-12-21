@@ -64,10 +64,12 @@ While startup holds the per-cancellation-target startup lease
 bounded by **one shared 10 s deadline across all seven exchanges**, not a 10 s
 allowance per request (`STARTUP_RTSP_TIMEOUT`, enforced by
 `RtspClient::handshake` / `DeadlineStream`). Connect, request write, and the
-response reads for every request spend from that same deadline. RTSP connection
-resolution and the post-handshake startup endpoint lookups use the isolated
-bounded startup-attachment resolver admission pool, so stuck shared discovery
-or probe lookups cannot fail a healthy confirmed launch's attachment.
+response reads for every request spend from that same deadline. Managed
+`StreamSession` startup resolves RTSP connections and post-handshake endpoints
+through the isolated bounded startup-attachment resolver admission pool, so
+stuck shared discovery/probe lookups or standalone public `RtspClient` lookups
+cannot fail a healthy confirmed launch's attachment; public standalone
+`RtspClient::new` uses the shared resolver pool.
 
 - **Why shared:** a host that slows each valid reply but stays under the old
   per-request 10 s timeout could otherwise stretch OPTIONS..PLAY to ~70 s while

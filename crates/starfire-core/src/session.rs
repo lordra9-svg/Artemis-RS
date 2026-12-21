@@ -1609,7 +1609,11 @@ impl StreamSession {
                 .and_then(|p| p.trim_end_matches('/').parse::<u16>().ok())
                 .unwrap_or(48010);
             let rtsp_url = format!("rtsp://{host}:{rtsp_port}");
-            let mut rtsp = RtspClient::new(&rtsp_url, STARTUP_RTSP_TIMEOUT)?;
+            let mut rtsp = RtspClient::new_with_admission(
+                &rtsp_url,
+                STARTUP_RTSP_TIMEOUT,
+                crate::discovery::ResolverAdmission::StartupAttachment,
+            )?;
 
             // Bind the media ports we advertise in RTSP SETUP (X-GS-ClientPort=
             // 50000-50001) so the host streams to where we listen, whether it uses the

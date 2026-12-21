@@ -12,6 +12,8 @@
 use std::io::{Read, Write};
 use std::time::{Duration, Instant};
 
+use crate::discovery::ResolverAdmission;
+
 /// Maximum RTSP response header size (excluding the terminating `\r\n\r\n`).
 /// Matches the HTTP client cap: far above Sunshine's small responses, while
 /// bounding memory from a hostile/broken peer.
@@ -157,12 +159,16 @@ impl RtspResponse {
 /// `/launch` must size `timeout` for all seven exchanges and arrange
 /// host-session cancel/recovery on handshake error; the managed
 /// `StreamSession::start` path performs startup rollback cleanup automatically.
+/// Public standalone clients resolve hostnames through the shared resolver
+/// pool; managed `StreamSession::start` uses the isolated startup-attachment
+/// pool so standalone lookups cannot starve a healthy launch's attachment.
 pub struct RtspClient {
     host: String,
     port: u16,
     target: String,
     cseq: u32,
     timeout: Duration,
+    resolver: ResolverAdmission,
 }
 
 impl RtspClient {
@@ -175,7 +181,20 @@ impl RtspClient {
     /// host-session cancel/recovery if the handshake fails; `/launch` may
     /// already have created/armed a host session. Managed
     /// `StreamSession::start` performs that rollback cleanup.
+    ///
+    /// Standalone/public clients resolve RTSP hostnames through the shared
+    /// resolver pool so they cannot fill the managed startup-attachment pool.
     pub fn new(rtsp_url: &str, timeout: Duration) -> crate::Result<Self> {
+        Self::new_with_admission(rtsp_url, timeout, ResolverAdmission::Shared)
+    }
+
+    /// Build with an explicit bounded resolver admission pool. Managed startup
+    /// uses `StartupAttachment`; standalone/public `new` uses `Shared`.
+    pub(crate) fn new_with_admission(
+        rtsp_url: &str,
+        timeout: Duration,
+        resolver: ResolverAdmission,
+    ) -> crate::Result<Self> {
         let rest = rtsp_url
             .strip_prefix("rtsp://")
             .ok_or_else(|| crate::Error::Protocol(format!("not an rtsp URL: {rtsp_url}")))?;
@@ -194,6 +213,7 @@ impl RtspClient {
             port,
             cseq: 0,
             timeout,
+            resolver,
         })
     }
 
@@ -254,7 +274,7 @@ impl RtspClient {
             &self.host,
             self.port,
             deadline,
-            crate::discovery::ResolverAdmission::StartupAttachment,
+            self.resolver,
         )?;
         let mut stream = DeadlineStream {
             sock: stream,
@@ -623,6 +643,19 @@ mod tests {
     #[test]
     fn new_rejects_non_rtsp_url() {
         assert!(RtspClient::new("http://x", Duration::from_secs(1)).is_err());
+    }
+
+    #[test]
+    fn resolver_admission_defaults_to_shared_and_supports_managed_attachment() {
+        let standalone = RtspClient::new("rtsp://127.0.0.1:48010", Duration::from_secs(1)).unwrap();
+        assert_eq!(standalone.resolver, ResolverAdmission::Shared);
+        let managed = RtspClient::new_with_admission(
+            "rtsp://127.0.0.1:48010",
+            Duration::from_secs(1),
+            ResolverAdmission::StartupAttachment,
+        )
+        .unwrap();
+        assert_eq!(managed.resolver, ResolverAdmission::StartupAttachment);
     }
 
     #[test]
