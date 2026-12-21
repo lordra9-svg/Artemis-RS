@@ -159,9 +159,10 @@ impl RtspResponse {
 /// `/launch` must size `timeout` for all seven exchanges and arrange
 /// host-session cancel/recovery on handshake error; the managed
 /// `StreamSession::start` path performs startup rollback cleanup automatically.
-/// Public standalone clients resolve hostnames through the shared resolver
-/// pool; managed `StreamSession::start` uses the isolated startup-attachment
-/// pool so standalone lookups cannot starve a healthy launch's attachment.
+/// Public standalone clients resolve hostnames through their own bounded
+/// direct-RTSP resolver pool; managed `StreamSession::start` uses the isolated
+/// startup-attachment pool so standalone lookups and shared probes cannot
+/// starve a healthy managed launch's attachment.
 pub struct RtspClient {
     host: String,
     port: u16,
@@ -182,14 +183,15 @@ impl RtspClient {
     /// already have created/armed a host session. Managed
     /// `StreamSession::start` performs that rollback cleanup.
     ///
-    /// Standalone/public clients resolve RTSP hostnames through the shared
-    /// resolver pool so they cannot fill the managed startup-attachment pool.
+    /// Standalone/public clients resolve RTSP hostnames through their own
+    /// bounded direct-RTSP pool so they are isolated from shared discovery
+    /// probes and cannot fill the managed startup-attachment pool.
     pub fn new(rtsp_url: &str, timeout: Duration) -> crate::Result<Self> {
-        Self::new_with_admission(rtsp_url, timeout, ResolverAdmission::Shared)
+        Self::new_with_admission(rtsp_url, timeout, ResolverAdmission::DirectRtsp)
     }
 
     /// Build with an explicit bounded resolver admission pool. Managed startup
-    /// uses `StartupAttachment`; standalone/public `new` uses `Shared`.
+    /// uses `StartupAttachment`; standalone/public `new` uses `DirectRtsp`.
     pub(crate) fn new_with_admission(
         rtsp_url: &str,
         timeout: Duration,
@@ -646,9 +648,9 @@ mod tests {
     }
 
     #[test]
-    fn resolver_admission_defaults_to_shared_and_supports_managed_attachment() {
+    fn resolver_admission_defaults_to_direct_rtsp_and_supports_managed_attachment() {
         let standalone = RtspClient::new("rtsp://127.0.0.1:48010", Duration::from_secs(1)).unwrap();
-        assert_eq!(standalone.resolver, ResolverAdmission::Shared);
+        assert_eq!(standalone.resolver, ResolverAdmission::DirectRtsp);
         let managed = RtspClient::new_with_admission(
             "rtsp://127.0.0.1:48010",
             Duration::from_secs(1),

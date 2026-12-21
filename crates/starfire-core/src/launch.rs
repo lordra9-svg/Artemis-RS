@@ -66,10 +66,11 @@ pub struct Session {
 }
 
 /// Why a `/launch` attempt failed, and whether the host may have committed a
-/// session. The protocol identifies `/cancel` only by `uniqueid`, so cleanup
-/// must not run when the host definitively refused the launch (it could cancel
-/// another caller's session), while unconfirmed outcomes leave the cleanup
-/// guard armed because the host may have committed despite the error.
+/// session. Sunshine `/cancel` is host-wide across any paired identity at the
+/// same normalized host + HTTPS port (not identity-scoped), so cleanup must not
+/// run when the host definitively refused the launch (it could cancel another
+/// caller's session), while unconfirmed outcomes leave the cleanup guard armed
+/// because the host may have committed despite the error.
 ///
 /// Returned by [`PairedClient::launch_attempt`] for direct callers managing the
 /// host lifecycle themselves; [`PairedClient::launch`] keeps the original
@@ -175,13 +176,24 @@ impl PairedClient {
     }
 
     /// Issue a request with `timeout` as one overall deadline across connect,
-    /// request write, TLS handshake, and response reads.
+    /// request write, TLS handshake, and response reads. Ordinary paired-client
+    /// host requests use the isolated direct-paired resolver pool so shared
+    /// discovery/probe lookups cannot starve serverinfo/applist/resume/cancel.
     fn get_within(
         &self,
         path: &str,
         timeout: Duration,
     ) -> crate::Result<crate::discovery::HttpResponse> {
-        let resp = self.https.get(&self.host, self.https_port, path, timeout)?;
+        let resp = self
+            .https
+            .get_with_phase(
+                &self.host,
+                self.https_port,
+                path,
+                timeout,
+                ResolverAdmission::DirectPaired,
+            )
+            .map_err(RequestFailure::into_error)?;
         if resp.status != 200 {
             return Err(crate::Error::Protocol(format!(
                 "{path}: HTTP {}",
@@ -234,7 +246,7 @@ impl PairedClient {
                 self.https_port,
                 &path,
                 self.timeout,
-                ResolverAdmission::Shared,
+                ResolverAdmission::DirectPaired,
             )
             .map_err(launch_transport_failure)?;
         if resp.status != 200 {
