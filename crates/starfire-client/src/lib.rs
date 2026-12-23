@@ -1025,15 +1025,19 @@ impl Pipeline {
 
         let (launch_cfg, announce_cfg) = stream_configs(cfg);
         let (events_tx, events) = session::event_channel();
-        let mut sess = StreamSession::start(
+        let mut sess = match StreamSession::start_with_cancel(
             client,
             &cfg.host,
             &app,
             &launch_cfg,
             &announce_cfg,
             events_tx,
-        )
-        .map_err(|e| format!("session start: {e}"))?;
+            || self.stop.load(Ordering::Acquire),
+        ) {
+            Ok(sess) => sess,
+            Err(_) if self.stop.load(Ordering::Acquire) => return Ok(()),
+            Err(e) => return Err(format!("session start: {e}")),
+        };
         if let Ok(mut st) = self.stats.lock() {
             st.set_live_net(sess.net_handle());
         }

@@ -157,8 +157,12 @@ impl RtspResponse {
 /// `OPTIONS..PLAY` handshake when used via [`handshake`](Self::handshake), not
 /// a per-request allowance. Direct callers that call `handshake` after
 /// `/launch` must size `timeout` for all seven exchanges and arrange
-/// host-session cancel/recovery on handshake error; the managed
-/// `StreamSession::start` path performs startup rollback cleanup automatically.
+/// host-session cancel/recovery on handshake error. Managed
+/// `StreamSession::start` performs startup rollback cleanup automatically,
+/// except when attachment fails due to typed resolver admission contention
+/// (`Error::ResolverContention`): rollback is disarmed and the error is marked
+/// for `session::is_startup_attachment_rollback_skipped`; callers should
+/// reconcile host state (see docs/protocol/04-applist-and-launch.md).
 /// Public standalone clients resolve hostnames through their own bounded
 /// direct-RTSP resolver pool; managed `StreamSession::start` uses the isolated
 /// startup-attachment pool so standalone lookups and shared probes cannot
@@ -181,7 +185,11 @@ impl RtspClient {
     /// call). Direct callers must size it for the full handshake and arrange
     /// host-session cancel/recovery if the handshake fails; `/launch` may
     /// already have created/armed a host session. Managed
-    /// `StreamSession::start` performs that rollback cleanup.
+    /// `StreamSession::start` performs that rollback cleanup, except on typed
+    /// resolver admission contention (`Error::ResolverContention`), where
+    /// rollback is disarmed and the error is marked for
+    /// `session::is_startup_attachment_rollback_skipped` for reconciliation
+    /// (see docs/protocol/04-applist-and-launch.md).
     ///
     /// Standalone/public clients resolve RTSP hostnames through their own
     /// bounded direct-RTSP pool so they are isolated from shared discovery
@@ -400,8 +408,12 @@ impl RtspClient {
     /// The constructor `timeout` is one cumulative deadline across all seven
     /// exchanges, not a per-request timeout. Direct callers that launched the
     /// app must size it for the full handshake and, on error, arrange
-    /// host-session cancel/recovery themselves; managed `StreamSession::start`
-    /// performs confirmed-launch rollback cleanup automatically.
+    /// host-session cancel/recovery themselves. Managed
+    /// `StreamSession::start` performs confirmed-launch rollback cleanup
+    /// automatically, except on typed resolver admission contention
+    /// (`Error::ResolverContention`), where rollback is disarmed and the error
+    /// is marked for `session::is_startup_attachment_rollback_skipped`;
+    /// callers should reconcile host state (docs/protocol/04-applist-and-launch.md).
     pub fn handshake(&mut self, cfg: &AnnounceConfig) -> crate::Result<RtspSession> {
         const GS: (&str, &str) = ("X-GS-ClientVersion", "14");
         let target = self.target.clone();

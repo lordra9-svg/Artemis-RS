@@ -118,6 +118,10 @@ const CONTROL_EVENTS_PER_PASS: usize = 32;
 const POOL_LIMIT: usize = 1024;
 /// Overall timeout for best-effort host cancellation requests.
 const CANCEL_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+/// Poll slice while waiting on a startup lease so an external cancellation
+/// (Client::stop) wakes a queued startup promptly without busy-spinning.
+const STARTUP_LEASE_CANCEL_POLL_INTERVAL: std::time::Duration =
+    std::time::Duration::from_millis(25);
 /// Maximum time a start attempt waits for another attempt's startup lease on
 /// the same cancellation target before failing instead of blocking forever.
 ///
@@ -625,37 +629,52 @@ impl StartupLeaseGuard {
     fn acquire_with_timeout(
         key: StartupLeaseKey,
         timeout: std::time::Duration,
-        mut on_wait: impl FnMut(),
+        on_wait: impl FnMut(),
     ) -> crate::Result<Self> {
+        Self::acquire_with_cancel(key, timeout, on_wait, || false)
+    }
+
+    /// Like `acquire_with_timeout`, but also wakes while queued when `cancelled`
+    /// returns true (polling at a small bounded slice) and returns an error
+    /// without acquiring the lease, mutating the active set, or sending any
+    /// host cancellation. Used by `StreamSession::start_with_cancel` so
+    /// `Client::stop` can abort a queued startup promptly.
+    fn acquire_with_cancel(
+        key: StartupLeaseKey,
+        timeout: std::time::Duration,
+        mut on_wait: impl FnMut(),
+        cancelled: impl Fn() -> bool,
+    ) -> crate::Result<Self> {
+        if cancelled() {
+            return Err(startup_lease_cancelled_error(&key));
+        }
         let (lock, wake) = startup_leases();
         let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = std::time::Instant::now().checked_add(timeout);
         while active.contains(&key) {
-            on_wait();
-            match deadline {
-                Some(deadline) => {
-                    let now = std::time::Instant::now();
-                    if now >= deadline {
-                        return Err(crate::Error::Protocol(format!(
-                            "timed out waiting for startup lease on {}:{}",
-                            key.host, key.https_port
-                        )));
-                    }
-                    let (guard, wait) = wake
-                        .wait_timeout(active, deadline.saturating_duration_since(now))
-                        .unwrap_or_else(|e| e.into_inner());
-                    active = guard;
-                    if wait.timed_out() && active.contains(&key) {
-                        return Err(crate::Error::Protocol(format!(
-                            "timed out waiting for startup lease on {}:{}",
-                            key.host, key.https_port
-                        )));
-                    }
-                }
-                None => {
-                    active = wake.wait(active).unwrap_or_else(|e| e.into_inner());
-                }
+            if cancelled() {
+                return Err(startup_lease_cancelled_error(&key));
             }
+            on_wait();
+            let now = std::time::Instant::now();
+            let wait_for = match deadline {
+                Some(deadline) => {
+                    if now >= deadline {
+                        return Err(startup_lease_timeout_error(&key));
+                    }
+                    deadline
+                        .saturating_duration_since(now)
+                        .min(STARTUP_LEASE_CANCEL_POLL_INTERVAL)
+                }
+                None => STARTUP_LEASE_CANCEL_POLL_INTERVAL,
+            };
+            let (guard, _) = wake
+                .wait_timeout(active, wait_for)
+                .unwrap_or_else(|e| e.into_inner());
+            active = guard;
+        }
+        if cancelled() {
+            return Err(startup_lease_cancelled_error(&key));
         }
         active.insert(key.clone());
         Ok(Self { key })
@@ -669,6 +688,20 @@ impl Drop for StartupLeaseGuard {
         active.remove(&self.key);
         wake.notify_all();
     }
+}
+
+fn startup_lease_timeout_error(key: &StartupLeaseKey) -> crate::Error {
+    crate::Error::Protocol(format!(
+        "timed out waiting for startup lease on {}:{}",
+        key.host, key.https_port
+    ))
+}
+
+fn startup_lease_cancelled_error(key: &StartupLeaseKey) -> crate::Error {
+    crate::Error::Protocol(format!(
+        "startup cancelled while waiting for startup lease on {}:{}",
+        key.host, key.https_port
+    ))
 }
 
 /// Latest successfully started session for one host cancellation target.
@@ -1608,6 +1641,23 @@ impl StreamSession {
         announce: &crate::rtsp::AnnounceConfig,
         events: EventSender,
     ) -> crate::Result<Self> {
+        Self::start_with_cancel(client, host, app_id, launch, announce, events, || false)
+    }
+
+    /// Like [`start`](Self::start), but aborts while waiting for the startup
+    /// lease when `cancelled` returns true (used by `Client::stop` to interrupt
+    /// a queued startup). Cancellation before lease acquisition returns an error
+    /// without touching the lease, owner map, or host session.
+    #[doc(hidden)]
+    pub fn start_with_cancel(
+        client: crate::launch::PairedClient,
+        host: &str,
+        app_id: &str,
+        launch: &crate::launch::LaunchConfig,
+        announce: &crate::rtsp::AnnounceConfig,
+        events: EventSender,
+        cancelled: impl Fn() -> bool,
+    ) -> crate::Result<Self> {
         use crate::launch::LaunchFailure;
         use crate::rtsp::RtspClient;
         use std::sync::atomic::{AtomicBool, AtomicU32};
@@ -1626,7 +1676,12 @@ impl StreamSession {
         // it waited (that earlier start registers ownership before releasing
         // the lease).
         let owner_before_wait = SessionOwner::current_generation(&cancel_key);
-        let lease = StartupLeaseGuard::acquire(cancel_key.clone())?;
+        let lease = StartupLeaseGuard::acquire_with_cancel(
+            cancel_key.clone(),
+            STARTUP_LEASE_WAIT_TIMEOUT,
+            || {},
+            &cancelled,
+        )?;
         // Keep the abandoned-incumbent marker tied to acquisition time: an
         // owner that existed before/during the wait is gone now.
         let stale_cleanup_abandoned =
@@ -2925,6 +2980,51 @@ mod tests {
             .recv_timeout(Duration::from_secs(2))
             .expect("second lease acquired after first released");
         waiter.join().unwrap();
+    }
+
+    #[test]
+    fn cancelled_startup_lease_waiter_exits_without_disturbing_holder() {
+        let key = lease_key("cancelled-wait-id", "192.0.2.30", 47984);
+        let first = StartupLeaseGuard::acquire(key.clone()).expect("holder lease");
+        let cancelled = Arc::new(AtomicBool::new(false));
+        let (waiting_tx, waiting_rx) = mpsc::channel();
+        let mut waiting_tx = Some(waiting_tx);
+        let cancel_waiter = cancelled.clone();
+        let waiter_key = key.clone();
+        let waiter = std::thread::spawn(move || {
+            let started = Instant::now();
+            let result = StartupLeaseGuard::acquire_with_cancel(
+                waiter_key,
+                Duration::from_secs(60),
+                || {
+                    if let Some(tx) = waiting_tx.take() {
+                        let _ = tx.send(());
+                    }
+                },
+                || cancel_waiter.load(Ordering::Acquire),
+            );
+            (result.err(), started.elapsed())
+        });
+        waiting_rx
+            .recv_timeout(Duration::from_secs(2))
+            .expect("waiter must queue behind holder lease");
+        cancelled.store(true, Ordering::Release);
+        let (err, elapsed) = waiter.join().unwrap();
+        let err = err.expect("cancelled startup waiter must return an error");
+        assert!(err.to_string().contains("cancelled"));
+        assert!(
+            elapsed < Duration::from_secs(1),
+            "cancellation must wake the queued waiter promptly, took {elapsed:?}"
+        );
+        assert!(
+            StartupLeaseGuard::acquire_with_timeout(key.clone(), Duration::from_millis(20), || {})
+                .is_err(),
+            "cancelled waiter must leave holder lease untouched"
+        );
+        drop(first);
+        let after = StartupLeaseGuard::acquire_with_timeout(key, Duration::from_millis(200), || {})
+            .expect("lease is free after holder drops");
+        drop(after);
     }
 
     #[test]
