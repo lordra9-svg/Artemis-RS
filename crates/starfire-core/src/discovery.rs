@@ -814,7 +814,7 @@ mod tests {
             Ok(_) => panic!("slot acquisition must not exceed the cap"),
             Err(e) => e,
         };
-        match err {
+        match &err {
             crate::Error::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::TimedOut),
             other => panic!("expected timed-out io error, got {other:?}"),
         }
