@@ -201,8 +201,11 @@ pub(crate) fn connect_until_with_admission(
 /// established teardown, startup-cancel, and direct-cancel each have their own
 /// pools so shared or other-class stalls do not block them; if all slots in one
 /// of those pools are themselves stuck, another lookup in that same class can
-/// still time out the same way. A slot is released only when the blocking OS
-/// resolver call returns, and waiting for a slot never extends beyond the
+/// still time out the same way. Slot-wait deadline expiry is reported with
+/// `RESOLVER_ADMISSION_CONTENTION_MARKER` so managed startup can distinguish
+/// admission exhaustion from a target lookup/connect failure and avoid rolling
+/// back a healthy confirmed launch. A slot is released only when the blocking
+/// OS resolver call returns, and waiting for a slot never extends beyond the
 /// caller's overall deadline (so the connect timeline stays bounded). Direct IP
 /// literals bypass resolution entirely and take neither a slot nor any of this
 /// admission contention.
@@ -213,6 +216,10 @@ pub(crate) fn connect_until_with_admission(
 /// workers or an inline fallback would either reintroduce unbounded worker
 /// growth or let one blocking call exceed the caller's deadline. Callers that
 /// need guaranteed lookup progress should prefer IP literals where possible.
+/// Marker in the timed-out slot-wait error distinguishing resolver admission
+/// exhaustion from a target lookup timeout or connect failure.
+pub(crate) const RESOLVER_ADMISSION_CONTENTION_MARKER: &str =
+    "resolver admission capacity exhausted";
 const MAX_CONCURRENT_RESOLVERS: usize = 8;
 /// Separate bounded pool for managed startup pre-launch resolution
 /// (stale-session cancel + `/launch`) so those lookups cannot consume the
@@ -255,19 +262,22 @@ impl ResolverLimiter {
 
     fn acquire(&self, host: &str, port: u16, deadline: Instant) -> crate::Result<ResolverSlot<'_>> {
         let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waited_for_slot = false;
         loop {
             let now = Instant::now();
             if now >= deadline {
-                return Err(std::io::Error::new(
-                    std::io::ErrorKind::TimedOut,
-                    format!("hostname resolution timed out for {host}:{port}"),
-                )
-                .into());
+                let message = if waited_for_slot {
+                    format!("{RESOLVER_ADMISSION_CONTENTION_MARKER} for {host}:{port}")
+                } else {
+                    format!("hostname resolution timed out for {host}:{port}")
+                };
+                return Err(std::io::Error::new(std::io::ErrorKind::TimedOut, message).into());
             }
             if *in_flight < self.limit {
                 *in_flight += 1;
                 return Ok(ResolverSlot { limiter: self });
             }
+            waited_for_slot = true;
             let remaining = deadline.saturating_duration_since(now);
             let (guard, _) = self
                 .wake
@@ -293,6 +303,18 @@ struct ResolverSlot<'a> {
 impl Drop for ResolverSlot<'_> {
     fn drop(&mut self) {
         self.limiter.release();
+    }
+}
+
+/// Whether `error` is resolver admission contention (slot wait exhausted)
+/// rather than a target lookup/connect failure.
+pub(crate) fn is_resolver_admission_contention(error: &crate::Error) -> bool {
+    match error {
+        crate::Error::Io(io) => io
+            .to_string()
+            .contains(RESOLVER_ADMISSION_CONTENTION_MARKER),
+        crate::Error::Protocol(message) => message.contains(RESOLVER_ADMISSION_CONTENTION_MARKER),
+        _ => false,
     }
 }
 
@@ -797,9 +819,22 @@ mod tests {
             other => panic!("expected timed-out io error, got {other:?}"),
         }
         assert!(
+            is_resolver_admission_contention(&err),
+            "slot-wait deadline expiry must be distinguishable as admission contention"
+        );
+        assert!(
             started.elapsed() < Duration::from_secs(1),
             "slot wait must end at the caller deadline"
         );
+        let expired = crate::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "hostname resolution timed out for x:1",
+        ));
+        assert!(!is_resolver_admission_contention(&expired));
+        let wrapped = crate::Error::Protocol(format!(
+            "resolve x: {RESOLVER_ADMISSION_CONTENTION_MARKER} for x:1"
+        ));
+        assert!(is_resolver_admission_contention(&wrapped));
         drop(first);
         let released = limiter
             .acquire(

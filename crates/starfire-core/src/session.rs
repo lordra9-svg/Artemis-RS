@@ -401,6 +401,32 @@ fn stale_cleanup_abandoned_on_failure(
 }
 
 /// Stable marker embedded in managed [`StreamSession::start`] errors when a
+/// confirmed launch later failed attachment because the managed startup-attachment
+/// resolver pool was exhausted by other stalled lookups (admission contention,
+/// not a target failure). Host-wide rollback `/cancel` is skipped so a healthy
+/// confirmed launch is not cancelled; callers must reconcile host state.
+/// Prefer [`is_startup_attachment_rollback_skipped`] over parsing error text.
+pub const STARTUP_ATTACHMENT_CONTENTION_ROLLBACK_SKIPPED_MARKER: &str =
+    "confirmed host launch; rollback cancel skipped due to startup attachment resolver contention; host session may still be running";
+
+/// Whether a managed [`StreamSession::start`] error reports a confirmed
+/// launch whose attachment failed due to startup-attachment resolver admission
+/// contention and whose rollback cancel was skipped. Inspect/reconcile host
+/// state (`/serverinfo` current game or `/resume`) before retrying.
+pub fn is_startup_attachment_rollback_skipped(error: &crate::Error) -> bool {
+    matches!(
+        error,
+        crate::Error::Protocol(message) if message.contains(STARTUP_ATTACHMENT_CONTENTION_ROLLBACK_SKIPPED_MARKER)
+    )
+}
+
+fn with_startup_attachment_contention_context(error: crate::Error) -> crate::Error {
+    crate::Error::Protocol(format!(
+        "{error}; {STARTUP_ATTACHMENT_CONTENTION_ROLLBACK_SKIPPED_MARKER}; reconcile host session state (/serverinfo current game or /resume) before retrying"
+    ))
+}
+
+/// Stable marker embedded in managed [`StreamSession::start`] errors when a
 /// startup rollback `/cancel` was attempted but not confirmed. The host session
 /// may still be running; callers should reconcile host state before retrying.
 /// Prefer [`is_startup_rollback_failed`] over parsing error text.
@@ -450,6 +476,22 @@ fn finish_unconfirmed_launch_failure(
     if !startup_cancel.should_cancel() {
         startup_cancel.disarm();
         return with_unconfirmed_rollback_skipped_context(error);
+    }
+    finish_startup_rollback(startup_cancel, error)
+}
+
+/// Finish a post-launch attachment failure: a confirmed launch whose attachment
+/// failed only because the startup-attachment resolver pool was exhausted keeps
+/// the healthy host session instead of sending host-wide rollback; disarm the
+/// guard and mark the error for reconciliation. Other attachment failures keep
+/// the normal explicit rollback/rollback-failure disposition.
+fn finish_attachment_failure(
+    startup_cancel: &mut StartupCancel<'_>,
+    error: crate::Error,
+) -> crate::Error {
+    if crate::discovery::is_resolver_admission_contention(&error) {
+        startup_cancel.disarm();
+        return with_startup_attachment_contention_context(error);
     }
     finish_startup_rollback(startup_cancel, error)
 }
@@ -1532,11 +1574,14 @@ impl StreamSession {
     /// rollback `/cancel` is skipped to protect the incumbent and the returned
     /// error is marked for [`is_unconfirmed_launch_rollback_skipped`]; if an
     /// armed startup rollback `/cancel` fails, the returned error is marked for
-    /// [`is_startup_rollback_failed`]; if an incumbent owner disappeared during
-    /// the lease wait so stale cleanup was skipped, a launch failure is marked
-    /// for [`is_stale_cleanup_skipped_after_abandoned`]. In each case callers
-    /// must reconcile host session state (`/serverinfo` current game or
-    /// `/resume`) before retrying.
+    /// [`is_startup_rollback_failed`]; if a confirmed launch's attachment fails
+    /// due to startup-attachment resolver admission contention instead of a
+    /// target failure, host-wide rollback is skipped and the error is marked for
+    /// [`is_startup_attachment_rollback_skipped`]; if an incumbent owner
+    /// disappeared during the lease wait so stale cleanup was skipped, a launch
+    /// failure is marked for [`is_stale_cleanup_skipped_after_abandoned`]. In
+    /// each case callers must reconcile host session state (`/serverinfo`
+    /// current game or `/resume`) before retrying.
     pub fn start(
         client: crate::launch::PairedClient,
         host: &str,
@@ -1774,7 +1819,7 @@ impl StreamSession {
         let attachment = match attachment {
             Ok(attachment) => attachment,
             Err(err) => {
-                return Err(finish_startup_rollback(&mut startup_cancel, err));
+                return Err(finish_attachment_failure(&mut startup_cancel, err));
             }
         };
 
@@ -3093,6 +3138,49 @@ mod tests {
         assert!(!is_unconfirmed_launch_rollback_skipped(&refusal));
         assert!(!is_startup_rollback_failed(&refusal));
         assert!(!is_stale_cleanup_skipped_after_abandoned(&refusal));
+    }
+
+    #[test]
+    fn startup_attachment_contention_skips_rollback_and_marks_error() {
+        let key = lease_key("startup-attachment-contention-id", "127.0.0.107", 0);
+        let identity =
+            crate::pairing::ClientIdentity::generate("starfire-attachment-contention").unwrap();
+        let https =
+            crate::https::HttpsClient::new(&identity.cert_pem, &identity.key_pem, None).unwrap();
+        let client = crate::launch::PairedClient::new(
+            https,
+            &key.host,
+            key.https_port,
+            "attachment-contention-client",
+        );
+        let contention = crate::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!(
+                "{} for example.invalid:48010",
+                crate::discovery::RESOLVER_ADMISSION_CONTENTION_MARKER
+            ),
+        ));
+        let mut guard = StartupCancel::new(&client, &key, None);
+        guard.confirm_launch();
+        assert!(guard.should_cancel());
+        let marked = finish_attachment_failure(&mut guard, contention);
+        assert!(is_startup_attachment_rollback_skipped(&marked));
+        assert!(
+            !guard.should_cancel(),
+            "contention skip must disarm rollback so Drop cannot cancel the healthy launch"
+        );
+        let text = marked.to_string();
+        assert!(text.contains(STARTUP_ATTACHMENT_CONTENTION_ROLLBACK_SKIPPED_MARKER));
+        assert!(text.contains("/serverinfo") && text.contains("/resume"));
+
+        let mut normal_guard = StartupCancel::new(&client, &key, None);
+        normal_guard.confirm_launch();
+        let normal = finish_attachment_failure(
+            &mut normal_guard,
+            crate::Error::Protocol("rtsp handshake failed".into()),
+        );
+        assert!(!is_startup_attachment_rollback_skipped(&normal));
+        assert!(is_startup_rollback_failed(&normal));
     }
 
     #[test]

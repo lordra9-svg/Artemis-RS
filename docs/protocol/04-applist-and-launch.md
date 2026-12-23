@@ -204,8 +204,14 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   stays skipped (no blind cancel), and a resulting launch failure is marked with
   `session::STALE_CLEANUP_SKIPPED_AFTER_ABANDONED_MARKER`, detectable with
   `session::is_stale_cleanup_skipped_after_abandoned`, so the caller can
-  reconcile host state and retry. Successful rollback and Rejected paths with no
-  such history preserve the original error without these markers.
+  reconcile host state and retry. If a confirmed launch's attachment fails only
+  because managed startup-attachment resolver admission was exhausted by other
+  stalled lookups (not a target lookup/connect failure), host-wide rollback is
+  skipped so a healthy confirmed launch is not cancelled; the error carries
+  `session::STARTUP_ATTACHMENT_CONTENTION_ROLLBACK_SKIPPED_MARKER`, detectable
+  with `session::is_startup_attachment_rollback_skipped`, for caller
+  reconciliation. Successful rollback and Rejected paths with no such history
+  preserve the original error without these markers.
 - **Resolver pool isolation (attachment + cancels):** hostname resolution for
   managed startup pre-launch (stale-session `/cancel` and `/launch`) and
   attachment (RTSP connect and startup endpoint resolution), direct

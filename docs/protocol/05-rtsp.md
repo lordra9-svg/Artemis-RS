@@ -72,7 +72,10 @@ startup-pre-launch pool; stalled pre-launch lookups for other targets, shared
 discovery/probe lookups, or standalone public `RtspClient` lookups cannot
 consume attachment capacity and fail a healthy confirmed launch's attachment.
 Public standalone `RtspClient::new` uses its own isolated bounded direct-RTSP
-resolver pool.
+resolver pool. If managed startup attachment fails specifically because the
+startup-attachment resolver pool was exhausted by other lookups, startup skips
+host-wide rollback of the confirmed launch and returns a reconciliation-marked
+error instead of cancelling healthy host state.
 
 - **Why shared:** a host that slows each valid reply but stays under the old
   per-request 10 s timeout could otherwise stretch OPTIONS..PLAY to ~70 s while
