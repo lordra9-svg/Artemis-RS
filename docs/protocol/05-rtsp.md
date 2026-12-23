@@ -88,7 +88,10 @@ error instead of cancelling healthy host state.
   even though no request was malformed or hung. Because `/launch` already
   succeeded and confirmed a host session, startup cleanup then sends the
   best-effort host-wide `/cancel` (across any paired identity at the same host
-  + HTTPS port), rolling back that confirmed launch.
+  + HTTPS port), rolling back that confirmed launch — except when attachment
+  fails specifically due to startup-attachment resolver admission contention
+  (slot-wait/contended-budget exhaustion), where rollback is skipped and the
+  caller must reconcile host state.
   There is no way to remove this cliff while keeping all three guarantees:
   (a) bounded startup admission, (b) a bounded handshake while the lease is
   held, and (c) no orphaned host session after a confirmed launch. Skipping

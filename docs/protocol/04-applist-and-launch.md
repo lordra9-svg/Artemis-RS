@@ -186,8 +186,10 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   stale-session `/cancel`, and its armed rollback `/cancel` is skipped for
   pre-launch/unconfirmed launch failures to protect the incumbent's live
   session. A confirmed launch (`launch_attempt` returned `Ok`) that fails during
-  attachment/RTSP/startup always performs rollback `/cancel` even if a local
-  incumbent owner remains registered: the host accepted a fresh launch, the old
+  attachment/RTSP/startup performs rollback `/cancel` even if a local
+  incumbent owner remains registered, except when attachment fails specifically
+  due to resolver admission contention (below), where rollback is skipped and
+  the caller must reconcile; otherwise the host accepted a fresh launch, the old
   local owner may be stale, and leaving the new host session running would
   orphan it. A fresh start with no incumbent owner keeps the single cleanup
   rollback behavior. When `/launch` is unconfirmed and rollback was skipped due
@@ -207,9 +209,10 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   reconcile host state and retry. If a confirmed launch's attachment fails only
   because managed startup-attachment resolver admission was exhausted by other
   stalled lookups (not a target lookup/connect failure), host-wide rollback is
-  skipped so a healthy confirmed launch is not cancelled; the error carries
-  `session::STARTUP_ATTACHMENT_CONTENTION_ROLLBACK_SKIPPED_MARKER`, detectable
-  with `session::is_startup_attachment_rollback_skipped`, for caller
+  skipped so a healthy confirmed launch is not cancelled, the incumbent owner
+  entry is superseded so an old handle cannot later cancel the kept session, and
+  the error carries `session::STARTUP_ATTACHMENT_CONTENTION_ROLLBACK_SKIPPED_MARKER`,
+  detectable with `session::is_startup_attachment_rollback_skipped`, for caller
   reconciliation. Successful rollback and Rejected paths with no such history
   preserve the original error without these markers.
 - **Resolver pool isolation (attachment + cancels):** hostname resolution for
@@ -229,8 +232,10 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   literals still bypass resolution and admission entirely, and the request's
   overall deadline and request-write reserve are unchanged.
 - **RTSP shared-budget rollback cliff:** after a confirmed `/launch`, startup
-  cleanup also runs when the RTSP handshake fails. The handshake uses one shared
-  10 s deadline across all seven requests (see
+  cleanup also runs when the RTSP handshake fails, except when attachment fails
+  specifically due to startup-attachment resolver admission contention (rollback
+  skipped for reconciliation as above). The handshake uses one shared 10 s
+  deadline across all seven requests (see
   [05-rtsp.md](05-rtsp.md#startup-handshake-budget-and-confirmed-launch-rollback)),
   so a host whose individually valid exchanges together exceed that budget is
   cancelled. Skipping cleanup would orphan the confirmed host session, and

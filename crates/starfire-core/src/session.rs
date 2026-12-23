@@ -483,14 +483,17 @@ fn finish_unconfirmed_launch_failure(
 /// Finish a post-launch attachment failure: a confirmed launch whose attachment
 /// failed only because the startup-attachment resolver pool was exhausted keeps
 /// the healthy host session instead of sending host-wide rollback; disarm the
-/// guard and mark the error for reconciliation. Other attachment failures keep
-/// the normal explicit rollback/rollback-failure disposition.
+/// guard, supersede any incumbent owner entry so its later teardown cannot
+/// cancel the kept session, and mark the error for reconciliation. Other
+/// attachment failures keep the normal explicit rollback/rollback-failure
+/// disposition.
 fn finish_attachment_failure(
     startup_cancel: &mut StartupCancel<'_>,
     error: crate::Error,
 ) -> crate::Error {
     if crate::discovery::is_resolver_admission_contention(&error) {
         startup_cancel.disarm();
+        let _ = SessionOwner::supersede(startup_cancel.key);
         return with_startup_attachment_contention_context(error);
     }
     finish_startup_rollback(startup_cancel, error)
@@ -708,6 +711,16 @@ impl SessionOwner {
             .unwrap_or_else(|e| e.into_inner())
             .get(key)
             .copied()
+    }
+
+    /// Remove any current owner entry for `key` during a startup supersession
+    /// (without registering a replacement). The old handle then fails
+    /// `is_current` and its later teardown skips host-wide cancellation.
+    fn supersede(key: &StartupLeaseKey) -> Option<u64> {
+        session_owners()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove(key)
     }
 
     /// Remove this owner only when it is still the latest generation.
@@ -1547,12 +1560,12 @@ fn resolve_endpoint_ipv4_until(
         deadline,
         crate::discovery::ResolverAdmission::StartupAttachment,
     )
-    .map_err(|e| {
-        let detail = match e {
-            crate::Error::Io(io) => io.to_string(),
-            other => other.to_string(),
-        };
-        crate::Error::Protocol(format!("resolve {host}: {detail}"))
+    .map_err(|e| match e {
+        crate::Error::ResolverContention(detail) => {
+            crate::Error::ResolverContention(format!("resolve {host}: {detail}"))
+        }
+        crate::Error::Io(io) => crate::Error::Protocol(format!("resolve {host}: {}", io)),
+        other => crate::Error::Protocol(format!("resolve {host}: {other}")),
     })?;
     addrs
         .into_iter()
@@ -3153,13 +3166,11 @@ mod tests {
             key.https_port,
             "attachment-contention-client",
         );
-        let contention = crate::Error::Io(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!(
-                "{} for example.invalid:48010",
-                crate::discovery::RESOLVER_ADMISSION_CONTENTION_MARKER
-            ),
-        ));
+        let incumbent = SessionOwner::register(key.clone());
+        assert!(incumbent.is_current());
+        let contention = crate::Error::ResolverContention(
+            "example.invalid:48010: slot wait exhausted the deadline".into(),
+        );
         let mut guard = StartupCancel::new(&client, &key, None);
         guard.confirm_launch();
         assert!(guard.should_cancel());
@@ -3169,6 +3180,12 @@ mod tests {
             !guard.should_cancel(),
             "contention skip must disarm rollback so Drop cannot cancel the healthy launch"
         );
+        assert!(
+            !incumbent.is_current(),
+            "contention skip must supersede incumbent owner so old teardown cannot cancel kept session"
+        );
+        assert!(SessionOwner::current_generation(&key).is_none());
+        drop(incumbent);
         let text = marked.to_string();
         assert!(text.contains(STARTUP_ATTACHMENT_CONTENTION_ROLLBACK_SKIPPED_MARKER));
         assert!(text.contains("/serverinfo") && text.contains("/resume"));
