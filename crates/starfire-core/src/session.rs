@@ -698,10 +698,16 @@ fn startup_lease_timeout_error(key: &StartupLeaseKey) -> crate::Error {
 }
 
 fn startup_lease_cancelled_error(key: &StartupLeaseKey) -> crate::Error {
-    crate::Error::Protocol(format!(
-        "startup cancelled while waiting for startup lease on {}:{}",
+    crate::Error::StartupCancelled(format!(
+        "waiting for startup lease on {}:{}",
         key.host, key.https_port
     ))
+}
+
+/// Whether `error` is the genuine queued-startup cancellation returned when the
+/// startup lease wait is interrupted (for example by `Client::stop`).
+pub fn is_startup_lease_cancelled(error: &crate::Error) -> bool {
+    matches!(error, crate::Error::StartupCancelled(_))
 }
 
 /// Latest successfully started session for one host cancellation target.
@@ -3011,7 +3017,11 @@ mod tests {
         cancelled.store(true, Ordering::Release);
         let (err, elapsed) = waiter.join().unwrap();
         let err = err.expect("cancelled startup waiter must return an error");
+        assert!(is_startup_lease_cancelled(&err));
         assert!(err.to_string().contains("cancelled"));
+        assert!(!is_startup_lease_cancelled(
+            &crate::Error::ResolverContention("slot wait exhausted".into())
+        ));
         assert!(
             elapsed < Duration::from_secs(1),
             "cancellation must wake the queued waiter promptly, took {elapsed:?}"

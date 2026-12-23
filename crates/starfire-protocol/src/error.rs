@@ -19,6 +19,9 @@ pub enum Error {
     #[error("resolver admission contention: {0}")]
     ResolverContention(String),
 
+    #[error("startup cancelled: {0}")]
+    StartupCancelled(String),
+
     #[error("i/o error: {0}")]
     Io(#[from] std::io::Error),
 }

@@ -860,9 +860,12 @@ impl Client {
 
     /// End the session and wait for the pipeline to finish tearing down (which
     /// tells the host to stop the stream), then return the final stats snapshot.
-    /// The returned `ClientStats` includes the frozen counters and the final
-    /// `host_cancel_status` once the join completes; callers may ignore it.
-    /// Dropping the client also ends the session, but without waiting.
+    /// A queued startup lease wait is cancelled promptly; other startup errors
+    /// (including attachment contention requiring host reconciliation) are still
+    /// preserved and reported. The returned `ClientStats` includes the frozen
+    /// counters and the final `host_cancel_status` once the join completes;
+    /// callers may ignore it. Dropping the client also ends the session, but
+    /// without waiting.
     pub fn stop(mut self) -> ClientStats {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
@@ -1035,7 +1038,7 @@ impl Pipeline {
             || self.stop.load(Ordering::Acquire),
         ) {
             Ok(sess) => sess,
-            Err(_) if self.stop.load(Ordering::Acquire) => return Ok(()),
+            Err(e) if session::is_startup_lease_cancelled(&e) => return Ok(()),
             Err(e) => return Err(format!("session start: {e}")),
         };
         if let Ok(mut st) = self.stats.lock() {
