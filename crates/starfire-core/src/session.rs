@@ -466,15 +466,18 @@ fn finish_startup_rollback(
 }
 
 /// Finish an unconfirmed launch error exactly once: either perform the armed
-/// rollback now, or record the incumbent-skip disposition and disarm the guard so
-/// a later Drop (for example after the incumbent owner disappears) cannot send a
-/// hidden host-wide cancel that contradicts the returned error.
+/// rollback now, or record the incumbent-skip disposition, supersede the
+/// incumbent owner entry (so any old teardown waiting on this startup lease
+/// fails its post-lease `is_current` check and cannot cancel a possibly-committed
+/// replacement), and disarm the guard so a later Drop cannot send a hidden
+/// host-wide cancel that contradicts the returned error.
 fn finish_unconfirmed_launch_failure(
     startup_cancel: &mut StartupCancel<'_>,
     error: crate::Error,
 ) -> crate::Error {
     if !startup_cancel.should_cancel() {
         startup_cancel.disarm();
+        let _ = SessionOwner::supersede(startup_cancel.key);
         return with_unconfirmed_rollback_skipped_context(error);
     }
     finish_startup_rollback(startup_cancel, error)
@@ -1584,8 +1587,10 @@ impl StreamSession {
     /// (early start failures before a session exists release the claim).
     ///
     /// If `/launch` is unconfirmed while a local incumbent owner is registered,
-    /// rollback `/cancel` is skipped to protect the incumbent and the returned
-    /// error is marked for [`is_unconfirmed_launch_rollback_skipped`]; if an
+    /// rollback `/cancel` is skipped to protect the incumbent (its owner entry is
+    /// superseded so an old teardown waiting on the startup lease cannot cancel a
+    /// possibly-committed replacement) and the returned error is marked for
+    /// [`is_unconfirmed_launch_rollback_skipped`]; if an
     /// armed startup rollback `/cancel` fails, the returned error is marked for
     /// [`is_startup_rollback_failed`]; if a confirmed launch's attachment fails
     /// due to startup-attachment resolver admission contention instead of a
@@ -3222,20 +3227,20 @@ mod tests {
             owner_before_wait.or_else(|| SessionOwner::current_generation(&key));
         assert!(owner_before_wait.is_some());
         let mut guard = StartupCancel::new(&client, &key, owner_before_wait);
-        // Incumbent teardown removes the generation before failure handling and Drop.
-        drop(incumbent);
-        assert!(SessionOwner::current_generation(&key).is_none());
-        assert!(
-            !guard.should_cancel(),
-            "owner observed after waiting must still gate rollback after release"
-        );
         let base = crate::Error::Protocol("launch: timed out".into());
         let marked = finish_unconfirmed_launch_failure(&mut guard, base);
         assert!(is_unconfirmed_launch_rollback_skipped(&marked));
         assert!(
+            !incumbent.is_current(),
+            "unconfirmed skip must supersede incumbent owner so old teardown cannot cancel a possible replacement"
+        );
+        assert!(SessionOwner::current_generation(&key).is_none());
+        assert!(
             !guard.should_cancel(),
             "skip path must disarm the guard so Drop cannot re-check later"
         );
+        drop(incumbent);
+        assert!(SessionOwner::current_generation(&key).is_none());
         assert!(guard.rollback_now().is_none());
         drop(guard);
     }

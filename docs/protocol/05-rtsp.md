@@ -90,8 +90,9 @@ error instead of cancelling healthy host state.
   best-effort host-wide `/cancel` (across any paired identity at the same host
   + HTTPS port), rolling back that confirmed launch — except when attachment
   fails specifically due to startup-attachment resolver admission contention
-  (slot-wait/contended-budget exhaustion), where rollback is skipped and the
-  caller must reconcile host state.
+  (slot-wait deadline exhaustion; target lookup/connect timeouts after slot
+  grant remain ordinary failures and keep rollback), where rollback is skipped
+  and the caller must reconcile host state.
   There is no way to remove this cliff while keeping all three guarantees:
   (a) bounded startup admission, (b) a bounded handshake while the lease is
   held, and (c) no orphaned host session after a confirmed launch. Skipping
@@ -111,9 +112,10 @@ error instead of cancelling healthy host state.
   have created/armed a host session, and a direct `RtspClient` has no automatic
   rollback. The managed `StreamSession` path performs the confirmed-launch
   cleanup described above; if an unconfirmed launch skips rollback because an
-  incumbent local owner is registered, `StreamSession::start` returns an error
-  marked for `session::is_unconfirmed_launch_rollback_skipped` so callers know
-  to reconcile host state; a failed managed rollback `/cancel` is likewise
+  incumbent local owner is registered, `StreamSession::start` supersedes the
+  incumbent owner entry and returns an error marked for
+  `session::is_unconfirmed_launch_rollback_skipped` so callers know to reconcile
+  host state; a failed managed rollback `/cancel` is likewise
   marked for `session::is_startup_rollback_failed` because the host session may
   still be running.
 

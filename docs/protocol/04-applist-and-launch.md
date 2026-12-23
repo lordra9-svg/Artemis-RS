@@ -193,11 +193,13 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   local owner may be stale, and leaving the new host session running would
   orphan it. A fresh start with no incumbent owner keeps the single cleanup
   rollback behavior. When `/launch` is unconfirmed and rollback was skipped due
-  to that incumbent guard, `StreamSession::start` returns an error carrying
-  `session::UNCONFIRMED_LAUNCH_ROLLBACK_SKIPPED_MARKER`, detectable with
-  `session::is_unconfirmed_launch_rollback_skipped`; the caller must reconcile
-  host state (`/serverinfo` current game or `/resume`) before retrying because
-  the host may have committed a new session. If an armed startup rollback
+  to that incumbent guard, `StreamSession::start` supersedes the incumbent
+  owner entry (so an old handle waiting on the startup lease fails its
+  ownership check and cannot cancel a possibly-committed replacement) and
+  returns an error carrying `session::UNCONFIRMED_LAUNCH_ROLLBACK_SKIPPED_MARKER`,
+  detectable with `session::is_unconfirmed_launch_rollback_skipped`; the caller
+  must reconcile host state (`/serverinfo` current game or `/resume`) before
+  retrying because the host may have committed a new session. If an armed startup rollback
   `/cancel` is attempted but not confirmed (for example a pre-write resolver
   failure), the returned error carries `session::STARTUP_ROLLBACK_FAILED_MARKER`,
   detectable with `session::is_startup_rollback_failed`; the host session may
@@ -207,8 +209,8 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   `session::STALE_CLEANUP_SKIPPED_AFTER_ABANDONED_MARKER`, detectable with
   `session::is_stale_cleanup_skipped_after_abandoned`, so the caller can
   reconcile host state and retry. If a confirmed launch's attachment fails only
-  because managed startup-attachment resolver admission was exhausted by other
-  stalled lookups (not a target lookup/connect failure), host-wide rollback is
+  because managed startup-attachment resolver admission slot wait exhausted
+  the deadline (not a target lookup/connect failure after slot grant), host-wide rollback is
   skipped so a healthy confirmed launch is not cancelled, the incumbent owner
   entry is superseded so an old handle cannot later cancel the kept session, and
   the error carries `session::STARTUP_ATTACHMENT_CONTENTION_ROLLBACK_SKIPPED_MARKER`,

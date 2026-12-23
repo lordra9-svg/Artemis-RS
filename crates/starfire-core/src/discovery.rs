@@ -163,18 +163,15 @@ pub(crate) fn connect_until_with_admission(
         )
         .into());
     }
-    let (addrs, contended) = resolve_until_internal(host, port, deadline, admission)?;
+    let addrs = resolve_until_with_admission(host, port, deadline, admission)?;
     if addrs.is_empty() {
         return Err(crate::Error::Protocol(format!(
             "could not resolve {host}:{port}"
         )));
     }
-    match try_connect_addrs(&addrs, deadline, |addr, remaining| {
+    Ok(try_connect_addrs(&addrs, deadline, |addr, remaining| {
         TcpStream::connect_timeout(&addr, remaining)
-    }) {
-        Ok(stream) => Ok(stream),
-        Err(e) => Err(connection_error_after_slot(host, port, contended, e)),
-    }
+    })?)
 }
 
 /// Process-wide caps on detached OS resolver workers. `to_socket_addrs` runs
@@ -204,15 +201,15 @@ pub(crate) fn connect_until_with_admission(
 /// established teardown, startup-cancel, and direct-cancel each have their own
 /// pools so shared or other-class stalls do not block them; if all slots in one
 /// of those pools are themselves stuck, another lookup in that same class can
-/// still time out the same way. Slot-wait deadline expiry, and timeouts after
-/// a contended slot acquisition consumed the remaining budget, are reported as
-/// `Error::ResolverContention` so managed startup can distinguish admission
-/// exhaustion from a target lookup/connect failure and avoid rolling back a
-/// healthy confirmed launch. A slot is released only when the blocking OS
-/// resolver call returns, and waiting for a slot never extends beyond the
-/// caller's overall deadline (so the connect timeline stays bounded). Direct IP
-/// literals bypass resolution entirely and take neither a slot nor any of this
-/// admission contention.
+/// still time out the same way. Only slot-wait deadline expiry is reported as
+/// typed `Error::ResolverContention` so managed startup can distinguish
+/// admission exhaustion from a target lookup/connect failure; once a slot is
+/// granted, target lookup/connect failures (including timeouts) remain ordinary
+/// errors and retain normal rollback behavior. A slot is released only when the
+/// blocking OS resolver call returns, and waiting for a slot never extends
+/// beyond the caller's overall deadline (so the connect timeline stays
+/// bounded). Direct IP literals bypass resolution entirely and take neither a
+/// slot nor any of this admission contention.
 ///
 /// There is no low-risk cancellation or fairness fix with std-only blocking
 /// resolution: stalled workers cannot be preempted, the limiter cannot tell a
@@ -281,10 +278,7 @@ impl ResolverLimiter {
             }
             if *in_flight < self.limit {
                 *in_flight += 1;
-                return Ok(ResolverSlot {
-                    limiter: self,
-                    contended: waited_for_slot,
-                });
+                return Ok(ResolverSlot { limiter: self });
             }
             waited_for_slot = true;
             let remaining = deadline.saturating_duration_since(now);
@@ -307,7 +301,6 @@ impl ResolverLimiter {
 
 struct ResolverSlot<'a> {
     limiter: &'a ResolverLimiter,
-    contended: bool,
 }
 
 impl Drop for ResolverSlot<'_> {
@@ -318,44 +311,6 @@ impl Drop for ResolverSlot<'_> {
 
 fn resolver_contention_error(host: &str, port: u16, detail: &str) -> crate::Error {
     crate::Error::ResolverContention(format!("{host}:{port}: {detail}"))
-}
-
-fn resolution_timeout_error(host: &str, port: u16, contended: bool) -> crate::Error {
-    if contended {
-        resolver_contention_error(
-            host,
-            port,
-            "contended slot exhausted remaining lookup budget",
-        )
-    } else {
-        std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            format!("hostname resolution timed out for {host}:{port}"),
-        )
-        .into()
-    }
-}
-
-fn connection_error_after_slot(
-    host: &str,
-    port: u16,
-    contended: bool,
-    error: std::io::Error,
-) -> crate::Error {
-    if contended
-        && matches!(
-            error.kind(),
-            std::io::ErrorKind::TimedOut | std::io::ErrorKind::WouldBlock
-        )
-    {
-        resolver_contention_error(
-            host,
-            port,
-            "contended slot exhausted remaining connect budget",
-        )
-    } else {
-        error.into()
-    }
 }
 
 /// Whether `error` is genuine resolver admission contention (typed cause)
@@ -422,17 +377,8 @@ pub(crate) fn resolve_until_with_admission(
     deadline: Instant,
     admission: ResolverAdmission,
 ) -> crate::Result<Vec<SocketAddr>> {
-    resolve_until_internal(host, port, deadline, admission).map(|(addrs, _)| addrs)
-}
-
-fn resolve_until_internal(
-    host: &str,
-    port: u16,
-    deadline: Instant,
-    admission: ResolverAdmission,
-) -> crate::Result<(Vec<SocketAddr>, bool)> {
     if let Ok(ip) = host.parse::<std::net::IpAddr>() {
-        return Ok((vec![SocketAddr::new(ip, port)], false));
+        return Ok(vec![SocketAddr::new(ip, port)]);
     }
     if Instant::now() >= deadline {
         return Err(std::io::Error::new(
@@ -442,7 +388,6 @@ fn resolve_until_internal(
         .into());
     }
     let slot = resolver_limiter(admission).acquire(host, port, deadline)?;
-    let contended = slot.contended;
     let (tx, rx) = std::sync::mpsc::sync_channel(1);
     let host_owned = host.to_string();
     let _resolver = std::thread::Builder::new()
@@ -457,11 +402,13 @@ fn resolve_until_internal(
         .map_err(crate::Error::from)?;
     let remaining = deadline.saturating_duration_since(Instant::now());
     match rx.recv_timeout(remaining) {
-        Ok(Ok(addrs)) => Ok((addrs, contended)),
+        Ok(Ok(addrs)) => Ok(addrs),
         Ok(Err(e)) => Err(e.into()),
-        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {
-            Err(resolution_timeout_error(host, port, contended))
-        }
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("hostname resolution timed out for {host}:{port}"),
+        )
+        .into()),
         Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::new(
             std::io::ErrorKind::Other,
             format!("hostname resolution failed for {host}:{port}"),
@@ -904,32 +851,14 @@ mod tests {
         assert!(matches!(immediate, crate::Error::Io(_)));
         assert!(!is_resolver_admission_contention(&immediate));
 
-        let lookup_contention = resolution_timeout_error("x.invalid", 1, true);
-        assert!(is_resolver_admission_contention(&lookup_contention));
-        let lookup_timeout = resolution_timeout_error("x.invalid", 1, false);
-        assert!(!is_resolver_admission_contention(&lookup_timeout));
-        assert!(matches!(lookup_timeout, crate::Error::Io(_)));
-        let connect_contention = connection_error_after_slot(
-            "x.invalid",
-            1,
-            true,
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"),
+        let target_timeout = crate::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "hostname resolution timed out for x.invalid:1",
+        ));
+        assert!(
+            !is_resolver_admission_contention(&target_timeout),
+            "target lookup/connect timeouts after slot grant must remain ordinary errors"
         );
-        assert!(is_resolver_admission_contention(&connect_contention));
-        let connect_refused = connection_error_after_slot(
-            "x.invalid",
-            1,
-            true,
-            std::io::Error::new(std::io::ErrorKind::ConnectionRefused, "refused"),
-        );
-        assert!(!is_resolver_admission_contention(&connect_refused));
-        let uncontended_timeout = connection_error_after_slot(
-            "x.invalid",
-            1,
-            false,
-            std::io::Error::new(std::io::ErrorKind::TimedOut, "connect timed out"),
-        );
-        assert!(!is_resolver_admission_contention(&uncontended_timeout));
         drop(first);
         let released = limiter
             .acquire(
