@@ -2252,9 +2252,9 @@ dependencies = [
 
 [[package]]
 name = "rusty_erasure"
-version = "0.4.4"
+version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "0ceb298ce330b115134a506cf169e00e66d88aece88a8e39b643c54bf3307a36"
+checksum = "c8aa8dc8c8a2a01c683e8ee7399b6640e169ee694bce0d186916273a9ee62165"
 dependencies = [
  "rusty_erasure-accel",
  "rusty_erasure-core",
@@ -2262,18 +2262,18 @@ dependencies = [
 
 [[package]]
 name = "rusty_erasure-accel"
-version = "0.4.4"
+version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "d6dddfbd59f9c93d4cba7d06278d15f9bd400133e9e63926a46b192ec92b183c"
+checksum = "23c4dde2a3f41b0249399707bad9000cc83f2e8f35967d6e4e0c553e6d609454"
 dependencies = [
  "rusty_erasure-core",
 ]
 
 [[package]]
 name = "rusty_erasure-core"
-version = "0.4.4"
+version = "0.4.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "f6ba9c57bfcab8ed6b8476e8076724e72d9473bae72952aed175f98e97a27f07"
+checksum = "e3aadd7ecd86aa69b7b5a2899797495a951c1a69335871d200aa1c7954d7c8a1"
 
 [[package]]
 name = "rusty_xml-core"
@@ -2904,9 +2904,9 @@ checksum = "009dbb7700f11c55ef83aebbe4c0e9cf1f1ac0844bd8d6f00dc38f302026e13a"
 
 [[package]]
 name = "tracing"
-version = "0.1.44"
+version = "0.1.45"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "63e71662fa4b2a2c3a26f570f037eb95bb1f85397f3cd8076caed2f026a6d100"
+checksum = "9261c4c33832b1ab2d4467efefbcb48b616461db0bc85dbbb398ef8058d71e77"
 dependencies = [
  "pin-project-lite",
  "tracing-attributes",
@@ -2915,13 +2915,13 @@ dependencies = [
 
 [[package]]
 name = "tracing-attributes"
-version = "0.1.31"
+version = "0.1.32"
 source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7490cfa5ec963746568740651ac6781f701c9c5ea257c58e057f3ba8cf69e8da"
+checksum = "a1bf18edb3c3149ac77584ae2b04ad490ff938f9acf35a61296cf105509fef64"
 dependencies = [
  "proc-macro2",
  "quote",
- "syn 2.0.118",
+ "syn 3.0.10",
 ]
 
 [[package]]
