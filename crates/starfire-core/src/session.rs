@@ -651,11 +651,13 @@ impl StartupLeaseGuard {
         let (lock, wake) = startup_leases();
         let mut active = lock.lock().unwrap_or_else(|e| e.into_inner());
         let deadline = std::time::Instant::now().checked_add(timeout);
+        let mut waited_for_slot = false;
         while active.contains(&key) {
             if cancelled() {
                 return Err(startup_lease_cancelled_error(&key));
             }
             on_wait();
+            waited_for_slot = true;
             let now = std::time::Instant::now();
             let wait_for = match deadline {
                 Some(deadline) => {
@@ -676,6 +678,13 @@ impl StartupLeaseGuard {
         if cancelled() {
             return Err(startup_lease_cancelled_error(&key));
         }
+        // A waiter can exit the while-loop because the holder removed the key
+        // just as the wait deadline passed; record that the loop waited so it
+        // cannot take the lease past its deadline.
+        if startup_lease_waited_past_deadline(waited_for_slot, deadline, std::time::Instant::now())
+        {
+            return Err(startup_lease_timeout_error(&key));
+        }
         active.insert(key.clone());
         Ok(Self { key })
     }
@@ -688,6 +697,14 @@ impl Drop for StartupLeaseGuard {
         active.remove(&self.key);
         wake.notify_all();
     }
+}
+
+fn startup_lease_waited_past_deadline(
+    waited_for_slot: bool,
+    deadline: Option<std::time::Instant>,
+    now: std::time::Instant,
+) -> bool {
+    waited_for_slot && deadline.is_some_and(|deadline| now >= deadline)
 }
 
 fn startup_lease_timeout_error(key: &StartupLeaseKey) -> crate::Error {
@@ -3035,6 +3052,26 @@ mod tests {
         let after = StartupLeaseGuard::acquire_with_timeout(key, Duration::from_millis(200), || {})
             .expect("lease is free after holder drops");
         drop(after);
+    }
+
+    #[test]
+    fn waited_startup_lease_acquisition_after_deadline_is_rejected() {
+        let now = Instant::now();
+        let expired = Some(now - Duration::from_millis(1));
+        assert!(
+            startup_lease_waited_past_deadline(true, expired, now),
+            "waiter exiting loop past deadline must not acquire"
+        );
+        assert!(
+            !startup_lease_waited_past_deadline(false, expired, now),
+            "uncontended acquisition skips the post-wait deadline check"
+        );
+        assert!(!startup_lease_waited_past_deadline(
+            true,
+            Some(now + Duration::from_secs(1)),
+            now
+        ));
+        assert!(!startup_lease_waited_past_deadline(true, None, now));
     }
 
     #[test]
