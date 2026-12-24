@@ -325,6 +325,9 @@ type LiveReassemblySnapshot = Arc<dyn Fn() -> ReassemblyStats + Send + Sync>;
 /// Mutable measurement state shared between the pipeline and the embedder.
 struct StatsState {
     started: Instant,
+    /// Frozen decoder-window elapsed duration after frame processing ends,
+    /// before cancellation/stop waits can extend the denominator.
+    elapsed_final: Option<Duration>,
     codec: Option<Codec>,
     resolution: (u32, u32),
     frames_decoded: u64,
@@ -373,6 +376,7 @@ impl StatsState {
         let now = Instant::now();
         Self {
             started: now,
+            elapsed_final: None,
             codec: None,
             resolution: (0, 0),
             frames_decoded: 0,
@@ -460,12 +464,19 @@ impl StatsState {
     /// same final sample across all cumulative counters. Clearing the live
     /// reassembly source makes later snapshots use this frozen sample against
     /// the reset/start baseline, just like the network and audio counters.
+    fn freeze_elapsed(&mut self) {
+        if self.elapsed_final.is_none() {
+            self.elapsed_final = Some(self.started.elapsed());
+        }
+    }
+
     fn publish_final(
         &mut self,
         final_stats: session::ShutdownNetStats,
         reassembly: ReassemblyStats,
         audio_dropped: u64,
     ) {
+        self.freeze_elapsed();
         self.net = final_stats.net;
         self.reassembly = reassembly;
         self.audio_dropped = audio_dropped;
@@ -583,7 +594,7 @@ impl StatsState {
             .net_elapsed_final
             .unwrap_or_else(|| self.net_started.elapsed());
         ClientStats {
-            elapsed: self.started.elapsed(),
+            elapsed: self.elapsed_final.unwrap_or_else(|| self.started.elapsed()),
             net_elapsed,
             codec: self.codec,
             resolution: self.resolution,
@@ -1188,6 +1199,11 @@ impl Pipeline {
             }
         })();
 
+        // Freeze the decoder-window duration as soon as frame processing ends,
+        // before worker joins or cancellation waits can extend the denominator.
+        if let Ok(mut st) = self.stats.lock() {
+            st.freeze_elapsed();
+        }
         // Join media/control workers, publish the frozen final counters under
         // the stats lock before host cancellation is requested, and then issue
         // cancellation atomically inside the same session call so the handle
@@ -1890,6 +1906,30 @@ mod tests {
         assert_eq!(
             snap.host_cancel_status,
             session::ShutdownCancelStatus::Attempted
+        );
+    }
+
+    #[test]
+    fn final_snapshot_uses_frozen_decoder_elapsed() {
+        let mut st = StatsState::new();
+        st.elapsed_final = Some(Duration::from_secs(2));
+        assert_eq!(st.snapshot().elapsed, Duration::from_secs(2));
+        st.freeze_elapsed();
+        assert_eq!(st.snapshot().elapsed, Duration::from_secs(2));
+        st.publish_final(
+            session::ShutdownNetStats {
+                net: NetStats::default(),
+                captured_at: Instant::now(),
+                cancel_status: session::ShutdownCancelStatus::NotAttempted,
+            },
+            ReassemblyStats::default(),
+            0,
+        );
+        assert_eq!(st.snapshot().elapsed, Duration::from_secs(2));
+        st.reset();
+        assert!(
+            st.snapshot().elapsed < Duration::from_secs(1),
+            "reset starts a fresh decoder window"
         );
     }
 
