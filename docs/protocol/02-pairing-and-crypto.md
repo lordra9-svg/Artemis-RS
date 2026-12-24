@@ -53,7 +53,10 @@ session-key material that downstream control/input/media planes consume.
 - Generate a **P-256 self-signed certificate** via `rcgen` (Apache/MIT) once per
   client install; persist it (per-host, see §01) encrypted at rest.
 - This cert is the durable client identity added to the host's trusted set during
-  pairing, and used for mTLS thereafter.
+  pairing, and used for mTLS thereafter. This crate does not yet persist that
+  identity across failed managed startups or expose an unpair endpoint; see the
+  pairing-failure residual in
+  [04-applist-and-launch.md](04-applist-and-launch.md#4-cancel).
 
 ## 2. The `/pair` ladder
 

@@ -233,6 +233,16 @@ Parameters we must send — **[CAPTURE-LOCKED]** names/encodings:
   the shared pool, total detached resolver workers remain capped); direct IP
   literals still bypass resolution and admission entirely, and the request's
   overall deadline and request-write reserve are unchanged.
+- **Accepted residual — failed managed startup after pairing leaves a trusted
+  host client entry:** the managed client pipeline pairs (phases 4/5) before the
+  mandatory `/applist` request. If `/applist` fails — including resolver
+  admission denial on the `DirectPaired` pool — the host has already finalized
+  that client certificate in its trusted set, while the local `PairedClient` is
+  dropped and a later `Client::connect` generates a new identity; retrying does
+  not remove the earlier trusted entry. This crate has no unpair protocol
+  endpoint and does not persist client identities, so full cleanup needs durable
+  client-identity storage and/or host-side unpair management outside this PR's
+  scope.
 - **RTSP shared-budget rollback cliff:** after a confirmed `/launch`, startup
   cleanup also runs when the RTSP handshake fails, except when attachment fails
   specifically due to startup-attachment resolver admission contention (rollback
