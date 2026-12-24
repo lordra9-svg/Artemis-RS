@@ -113,16 +113,308 @@ pub(crate) fn connect_with_timeout(
     port: u16,
     timeout: Duration,
 ) -> crate::Result<TcpStream> {
-    let addrs: Vec<SocketAddr> = (host, port).to_socket_addrs()?.collect();
+    connect_until(host, port, Instant::now() + timeout)
+}
+
+/// Which bounded resolver admission pool a hostname lookup uses.
+///
+/// Managed startup pre-launch (stale cancel / launch), managed post-confirmation
+/// startup attachment (RTSP connect / endpoint resolve), direct paired-client
+/// HTTP/RTSP attachment, established teardown, startup/rollback cleanup, and
+/// direct timed cancels each get their own bounded pool so stuck shared
+/// probes/lookups or other classes cannot consume every slot and starve a
+/// healthy direct/startup workflow or established session teardown.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum ResolverAdmission {
+    Shared,
+    StartupPreLaunch,
+    StartupAttachment,
+    DirectPaired,
+    DirectRtsp,
+    EstablishedTeardownCancel,
+    StartupCancel,
+    DirectCancel,
+}
+
+/// Resolve and connect to every address within a caller-supplied overall
+/// deadline (so callers can share one budget across resolution, connect, and
+/// later I/O). A stalled resolver thread is detached on timeout because the OS
+/// resolver call itself cannot be cancelled; detached workers are bounded
+/// process-wide by `ResolverLimiter` (see the tradeoff there). Direct IP
+/// literals bypass resolution, resolver capacity admission, and that
+/// contention.
+pub(crate) fn connect_until(host: &str, port: u16, deadline: Instant) -> crate::Result<TcpStream> {
+    connect_until_with_admission(host, port, deadline, ResolverAdmission::Shared)
+}
+
+/// Like [`connect_until`] but selects the bounded resolver admission pool
+/// (`Shared` for normal lifecycle lookups; the cancel classes are isolated
+/// from shared lookups and from each other).
+pub(crate) fn connect_until_with_admission(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    admission: ResolverAdmission,
+) -> crate::Result<TcpStream> {
+    if Instant::now() >= deadline {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("timed out before resolving {host}:{port}"),
+        )
+        .into());
+    }
+    let addrs = resolve_until_with_admission(host, port, deadline, admission)?;
     if addrs.is_empty() {
         return Err(crate::Error::Protocol(format!(
             "could not resolve {host}:{port}"
         )));
     }
-    let deadline = Instant::now() + timeout;
     Ok(try_connect_addrs(&addrs, deadline, |addr, remaining| {
         TcpStream::connect_timeout(&addr, remaining)
     })?)
+}
+
+/// Process-wide caps on detached OS resolver workers. `to_socket_addrs` runs
+/// a blocking OS resolution call that cannot be cancelled; a timed-out lookup
+/// leaves its worker detached until the OS call eventually returns. Capping
+/// concurrent workers bounds how many such threads can accumulate process-wide.
+/// Capacity acquisition waits only until the caller's overall deadline and
+/// maps expiry to `TimedOut`.
+///
+/// Shared lifecycle lookups, managed startup pre-launch (stale cancel +
+/// `/launch`), managed post-confirmation startup attachment (RTSP connect and
+/// startup endpoint resolution), direct paired-client HTTP, standalone public
+/// `RtspClient` connect, established teardown `/cancel`, startup/rollback
+/// cleanup `/cancel`, and direct timed `/cancel` each use separate pools.
+/// Pre-launch and post-confirmation attachment have distinct pools so stalled
+/// managed pre-launch lookups on other targets cannot consume all attachment
+/// slots and fail a healthy confirmed launch after it is already running;
+/// direct paired HTTP, standalone RTSP, and cancels are isolated as well. No
+/// class consumes another's slots, and total detached workers are bounded by
+/// the sum of all pool caps.
+///
+/// Tradeoff / residual: bounding detached workers turns stalls into admission
+/// contention within the affected pool. If all `MAX_CONCURRENT_RESOLVERS`
+/// shared lookups are stuck, a subsequent healthy shared hostname lookup can
+/// wait for a slot until its deadline and fail `TimedOut` without ever starting
+/// its resolver call. Startup pre-launch/attachment, direct paired/RTSP,
+/// established teardown, startup-cancel, and direct-cancel each have their own
+/// pools so shared or other-class stalls do not block them; if all slots in one
+/// of those pools are themselves stuck, another lookup in that same class can
+/// still time out the same way. Only slot-wait deadline expiry is reported as
+/// typed `Error::ResolverContention` so managed startup can distinguish
+/// admission exhaustion from a target lookup/connect failure; once a slot is
+/// granted, target lookup/connect failures (including timeouts) remain ordinary
+/// errors and retain normal rollback behavior. A slot is released only when the
+/// blocking OS resolver call returns, and waiting for a slot never extends
+/// beyond the caller's overall deadline (so the connect timeline stays
+/// bounded). Direct IP literals bypass resolution entirely and take neither a
+/// slot nor any of this admission contention.
+///
+/// There is no low-risk cancellation or fairness fix with std-only blocking
+/// resolution: stalled workers cannot be preempted, the limiter cannot tell a
+/// stuck lookup from a healthy one before the OS returns, and allowing overflow
+/// workers or an inline fallback would either reintroduce unbounded worker
+/// growth or let one blocking call exceed the caller's deadline. Callers that
+/// need guaranteed lookup progress should prefer IP literals where possible.
+const MAX_CONCURRENT_RESOLVERS: usize = 8;
+/// Separate bounded pool for managed startup pre-launch resolution
+/// (stale-session cancel + `/launch`) so those lookups cannot consume the
+/// post-confirmation attachment pool of another target.
+const MAX_CONCURRENT_STARTUP_PRELAUNCH_RESOLVERS: usize = 2;
+/// Separate bounded pool for managed post-confirmation startup attachment
+/// resolution (RTSP connect and endpoint resolution) so shared discovery/probe,
+/// standalone `RtspClient`, or other-target pre-launch lookups cannot starve a
+/// confirmed healthy launch's attachment.
+const MAX_CONCURRENT_STARTUP_ATTACHMENT_RESOLVERS: usize = 2;
+/// Separate bounded pool for direct paired-client ordinary host requests
+/// (launch/serverinfo/applist/resume/cancel), isolated from shared discovery
+/// probes and from managed startup/direct-RTSP attachment.
+const MAX_CONCURRENT_DIRECT_PAIRED_RESOLVERS: usize = 2;
+/// Separate bounded pool for standalone/public `RtspClient` connections,
+/// isolated from shared discovery probes and from managed startup attachment.
+const MAX_CONCURRENT_DIRECT_RTSP_RESOLVERS: usize = 2;
+/// Separate bounded pool for established-session teardown `/cancel` hostname
+/// resolution so shared/startup/rollback/direct-cancel pressure cannot starve it.
+const MAX_CONCURRENT_ESTABLISHED_TEARDOWN_CANCEL_RESOLVERS: usize = 2;
+/// Separate bounded pool for startup/rollback cleanup `/cancel` lookups.
+const MAX_CONCURRENT_STARTUP_CANCEL_RESOLVERS: usize = 2;
+/// Separate bounded pool for direct/public timed `/cancel` lookups.
+const MAX_CONCURRENT_DIRECT_CANCEL_RESOLVERS: usize = 2;
+
+struct ResolverLimiter {
+    limit: usize,
+    in_flight: std::sync::Mutex<usize>,
+    wake: std::sync::Condvar,
+}
+
+impl ResolverLimiter {
+    fn new(limit: usize) -> Self {
+        Self {
+            limit,
+            in_flight: std::sync::Mutex::new(0),
+            wake: std::sync::Condvar::new(),
+        }
+    }
+
+    fn acquire(&self, host: &str, port: u16, deadline: Instant) -> crate::Result<ResolverSlot<'_>> {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        let mut waited_for_slot = false;
+        loop {
+            let now = Instant::now();
+            if now >= deadline {
+                if waited_for_slot {
+                    return Err(resolver_contention_error(
+                        host,
+                        port,
+                        "slot wait exhausted the deadline",
+                    ));
+                }
+                return Err(std::io::Error::new(
+                    std::io::ErrorKind::TimedOut,
+                    format!("hostname resolution timed out for {host}:{port}"),
+                )
+                .into());
+            }
+            if *in_flight < self.limit {
+                *in_flight += 1;
+                return Ok(ResolverSlot { limiter: self });
+            }
+            waited_for_slot = true;
+            let remaining = deadline.saturating_duration_since(now);
+            let (guard, _) = self
+                .wake
+                .wait_timeout(in_flight, remaining)
+                .unwrap_or_else(|e| e.into_inner());
+            in_flight = guard;
+        }
+    }
+
+    fn release(&self) {
+        let mut in_flight = self.in_flight.lock().unwrap_or_else(|e| e.into_inner());
+        *in_flight = in_flight.saturating_sub(1);
+        // Wake all waiters so a waiter whose own deadline just expired cannot
+        // consume the only notification while a live waiter could take the slot.
+        self.wake.notify_all();
+    }
+}
+
+struct ResolverSlot<'a> {
+    limiter: &'a ResolverLimiter,
+}
+
+impl Drop for ResolverSlot<'_> {
+    fn drop(&mut self) {
+        self.limiter.release();
+    }
+}
+
+fn resolver_contention_error(host: &str, port: u16, detail: &str) -> crate::Error {
+    crate::Error::ResolverContention(format!("{host}:{port}: {detail}"))
+}
+
+/// Whether `error` is genuine resolver admission contention (typed cause)
+/// rather than a target lookup/connect failure.
+pub(crate) fn is_resolver_admission_contention(error: &crate::Error) -> bool {
+    matches!(error, crate::Error::ResolverContention(_))
+}
+
+fn resolver_limiter(admission: ResolverAdmission) -> &'static ResolverLimiter {
+    match admission {
+        ResolverAdmission::Shared => {
+            static LIMITER: std::sync::OnceLock<ResolverLimiter> = std::sync::OnceLock::new();
+            LIMITER.get_or_init(|| ResolverLimiter::new(MAX_CONCURRENT_RESOLVERS))
+        }
+        ResolverAdmission::StartupPreLaunch => {
+            static LIMITER: std::sync::OnceLock<ResolverLimiter> = std::sync::OnceLock::new();
+            LIMITER.get_or_init(|| ResolverLimiter::new(MAX_CONCURRENT_STARTUP_PRELAUNCH_RESOLVERS))
+        }
+        ResolverAdmission::StartupAttachment => {
+            static LIMITER: std::sync::OnceLock<ResolverLimiter> = std::sync::OnceLock::new();
+            LIMITER
+                .get_or_init(|| ResolverLimiter::new(MAX_CONCURRENT_STARTUP_ATTACHMENT_RESOLVERS))
+        }
+        ResolverAdmission::DirectPaired => {
+            static LIMITER: std::sync::OnceLock<ResolverLimiter> = std::sync::OnceLock::new();
+            LIMITER.get_or_init(|| ResolverLimiter::new(MAX_CONCURRENT_DIRECT_PAIRED_RESOLVERS))
+        }
+        ResolverAdmission::DirectRtsp => {
+            static LIMITER: std::sync::OnceLock<ResolverLimiter> = std::sync::OnceLock::new();
+            LIMITER.get_or_init(|| ResolverLimiter::new(MAX_CONCURRENT_DIRECT_RTSP_RESOLVERS))
+        }
+        ResolverAdmission::EstablishedTeardownCancel => {
+            static LIMITER: std::sync::OnceLock<ResolverLimiter> = std::sync::OnceLock::new();
+            LIMITER.get_or_init(|| {
+                ResolverLimiter::new(MAX_CONCURRENT_ESTABLISHED_TEARDOWN_CANCEL_RESOLVERS)
+            })
+        }
+        ResolverAdmission::StartupCancel => {
+            static LIMITER: std::sync::OnceLock<ResolverLimiter> = std::sync::OnceLock::new();
+            LIMITER.get_or_init(|| ResolverLimiter::new(MAX_CONCURRENT_STARTUP_CANCEL_RESOLVERS))
+        }
+        ResolverAdmission::DirectCancel => {
+            static LIMITER: std::sync::OnceLock<ResolverLimiter> = std::sync::OnceLock::new();
+            LIMITER.get_or_init(|| ResolverLimiter::new(MAX_CONCURRENT_DIRECT_CANCEL_RESOLVERS))
+        }
+    }
+}
+
+/// Resolve `host:port` to every address within `deadline`, using the shared
+/// process-wide bounded resolver limiter. Direct IP literals bypass resolution
+/// and the limiter, returning immediately even if the deadline has passed.
+pub(crate) fn resolve_until(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+) -> crate::Result<Vec<SocketAddr>> {
+    resolve_until_with_admission(host, port, deadline, ResolverAdmission::Shared)
+}
+
+/// Like [`resolve_until`] but selects the bounded resolver admission pool.
+pub(crate) fn resolve_until_with_admission(
+    host: &str,
+    port: u16,
+    deadline: Instant,
+    admission: ResolverAdmission,
+) -> crate::Result<Vec<SocketAddr>> {
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return Ok(vec![SocketAddr::new(ip, port)]);
+    }
+    if Instant::now() >= deadline {
+        return Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("timed out before resolving {host}:{port}"),
+        )
+        .into());
+    }
+    let slot = resolver_limiter(admission).acquire(host, port, deadline)?;
+    let (tx, rx) = std::sync::mpsc::sync_channel(1);
+    let host_owned = host.to_string();
+    let _resolver = std::thread::Builder::new()
+        .name("starfire-resolve".into())
+        .spawn(move || {
+            let result = (host_owned.as_str(), port)
+                .to_socket_addrs()
+                .map(|it| it.collect::<Vec<_>>());
+            drop(slot);
+            let _ = tx.send(result);
+        })
+        .map_err(crate::Error::from)?;
+    let remaining = deadline.saturating_duration_since(Instant::now());
+    match rx.recv_timeout(remaining) {
+        Ok(Ok(addrs)) => Ok(addrs),
+        Ok(Err(e)) => Err(e.into()),
+        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => Err(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            format!("hostname resolution timed out for {host}:{port}"),
+        )
+        .into()),
+        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => Err(std::io::Error::new(
+            std::io::ErrorKind::Other,
+            format!("hostname resolution failed for {host}:{port}"),
+        )
+        .into()),
+    }
 }
 
 fn try_connect_addrs<T, F>(
@@ -488,6 +780,156 @@ mod tests {
         .unwrap_err();
         assert_eq!(calls, 0);
         assert_eq!(err.kind(), std::io::ErrorKind::TimedOut);
+    }
+
+    #[test]
+    fn connect_until_rejects_expired_deadline_before_resolve() {
+        let err = connect_until(
+            "definitely-does-not-resolve.invalid",
+            1,
+            Instant::now() - Duration::from_millis(1),
+        )
+        .unwrap_err();
+        match err {
+            crate::Error::Io(e) => assert_eq!(e.kind(), std::io::ErrorKind::TimedOut),
+            other => panic!("expected timed-out io error, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn resolver_limiter_bounds_workers_and_reports_typed_contention() {
+        let limiter = ResolverLimiter::new(1);
+        let first = limiter
+            .acquire(
+                "first.invalid",
+                47984,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .expect("first resolver slot");
+        let started = Instant::now();
+        let err = match limiter.acquire(
+            "second.invalid",
+            47984,
+            Instant::now() + Duration::from_millis(50),
+        ) {
+            Ok(_) => panic!("slot acquisition must not exceed the cap"),
+            Err(e) => e,
+        };
+        match &err {
+            crate::Error::ResolverContention(message) => {
+                assert!(message.contains("second.invalid"));
+            }
+            other => panic!("expected typed resolver contention, got {other:?}"),
+        }
+        assert!(
+            is_resolver_admission_contention(&err),
+            "slot-wait deadline expiry must be distinguishable as admission contention"
+        );
+        assert!(
+            started.elapsed() < Duration::from_secs(1),
+            "slot wait must end at the caller deadline"
+        );
+        let expired = crate::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "hostname resolution timed out for x:1",
+        ));
+        assert!(!is_resolver_admission_contention(&expired));
+        let spoofed =
+            crate::Error::Protocol("RTSP/1.0 resolver admission capacity exhausted".into());
+        assert!(
+            !is_resolver_admission_contention(&spoofed),
+            "diagnostic text from a peer must not spoof admission contention"
+        );
+        let immediate = match limiter.acquire(
+            "immediate.invalid",
+            1,
+            Instant::now() - Duration::from_millis(1),
+        ) {
+            Ok(_) => panic!("expired deadline must fail before waiting for a slot"),
+            Err(e) => e,
+        };
+        assert!(matches!(immediate, crate::Error::Io(_)));
+        assert!(!is_resolver_admission_contention(&immediate));
+
+        let target_timeout = crate::Error::Io(std::io::Error::new(
+            std::io::ErrorKind::TimedOut,
+            "hostname resolution timed out for x.invalid:1",
+        ));
+        assert!(
+            !is_resolver_admission_contention(&target_timeout),
+            "target lookup/connect timeouts after slot grant must remain ordinary errors"
+        );
+        drop(first);
+        let released = limiter
+            .acquire(
+                "third.invalid",
+                47984,
+                Instant::now() + Duration::from_secs(1),
+            )
+            .expect("released resolver slot");
+        drop(released);
+
+        // Direct IP literals still bypass resolver workers/capacity (and keep
+        // their direct-address result even when the deadline has expired).
+        let direct: Vec<SocketAddr> = resolve_until("127.0.0.1", 47984, Instant::now())
+            .expect("direct IP bypasses resolution");
+        let expected: SocketAddr = "127.0.0.1:47984".parse().unwrap();
+        assert_eq!(direct, vec![expected]);
+        for admission in [
+            ResolverAdmission::StartupPreLaunch,
+            ResolverAdmission::StartupAttachment,
+            ResolverAdmission::DirectPaired,
+            ResolverAdmission::DirectRtsp,
+            ResolverAdmission::EstablishedTeardownCancel,
+            ResolverAdmission::StartupCancel,
+            ResolverAdmission::DirectCancel,
+        ] {
+            let direct_cancel =
+                resolve_until_with_admission("127.0.0.1", 47984, Instant::now(), admission)
+                    .expect("direct IP bypasses cancel resolver admission too");
+            assert_eq!(direct_cancel, vec![expected]);
+        }
+    }
+
+    #[test]
+    fn resolver_admission_uses_separate_bounded_pools() {
+        let shared = resolver_limiter(ResolverAdmission::Shared);
+        let prelaunch = resolver_limiter(ResolverAdmission::StartupPreLaunch);
+        let attachment = resolver_limiter(ResolverAdmission::StartupAttachment);
+        let paired = resolver_limiter(ResolverAdmission::DirectPaired);
+        let rtsp = resolver_limiter(ResolverAdmission::DirectRtsp);
+        let established = resolver_limiter(ResolverAdmission::EstablishedTeardownCancel);
+        let startup = resolver_limiter(ResolverAdmission::StartupCancel);
+        let direct = resolver_limiter(ResolverAdmission::DirectCancel);
+        let pools = [
+            shared,
+            prelaunch,
+            attachment,
+            paired,
+            rtsp,
+            established,
+            startup,
+            direct,
+        ];
+        for (i, a) in pools.iter().enumerate() {
+            for b in pools.iter().skip(i + 1) {
+                assert!(!std::ptr::eq(*a, *b));
+            }
+        }
+        assert_eq!(shared.limit, MAX_CONCURRENT_RESOLVERS);
+        assert_eq!(prelaunch.limit, MAX_CONCURRENT_STARTUP_PRELAUNCH_RESOLVERS);
+        assert_eq!(
+            attachment.limit,
+            MAX_CONCURRENT_STARTUP_ATTACHMENT_RESOLVERS
+        );
+        assert_eq!(paired.limit, MAX_CONCURRENT_DIRECT_PAIRED_RESOLVERS);
+        assert_eq!(rtsp.limit, MAX_CONCURRENT_DIRECT_RTSP_RESOLVERS);
+        assert_eq!(
+            established.limit,
+            MAX_CONCURRENT_ESTABLISHED_TEARDOWN_CANCEL_RESOLVERS
+        );
+        assert_eq!(startup.limit, MAX_CONCURRENT_STARTUP_CANCEL_RESOLVERS);
+        assert_eq!(direct.limit, MAX_CONCURRENT_DIRECT_CANCEL_RESOLVERS);
     }
 
     #[test]

@@ -63,7 +63,7 @@
 
 use std::collections::VecDeque;
 use std::fmt;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::mpsc::{Receiver, Sender, SyncSender, TrySendError};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::thread::{self, JoinHandle};
@@ -184,6 +184,8 @@ pub enum ClientEvent {
 pub struct ClientStats {
     /// Time since the session began streaming (or since [`Client::reset_stats`]).
     pub elapsed: Duration,
+    /// Elapsed time in the current network-counter window (used by `mbps`).
+    pub net_elapsed: Duration,
     pub codec: Option<Codec>,
     /// Decoded frame size.
     pub resolution: (u32, u32),
@@ -198,9 +200,19 @@ pub struct ClientStats {
     /// Reassembly counters (FEC recoveries, lost / skipped frames, late packets).
     pub reassembly: ReassemblyStats,
     /// Socket-level counters and the receive-buffer sizes the OS granted.
+    /// Live snapshots read each field independently from a relaxed atomic
+    /// without locking the receive hot path, so live values are approximate,
+    /// non-atomic samples with no fixed skew bound (e.g. `video_packets` and
+    /// `video_bytes` can be mutually inconsistent); after shutdown they are
+    /// the frozen final sample.
     pub net: NetStats,
     /// Control-channel round-trip time.
     pub rtt: Duration,
+    /// Outcome of the best-effort teardown `/cancel` once the session has shut
+    /// down. Before shutdown this is `NotAttempted`; after teardown it reports
+    /// whether a cancel request was attempted, failed definitely before the
+    /// request write (`NotSent`), or was not sent.
+    pub host_cancel_status: session::ShutdownCancelStatus,
     /// Raw audio datagrams dropped because the embedder was not reading them.
     pub audio_dropped: u64,
     /// First packet of a frame → frame decodable (network + pacing spread).
@@ -235,9 +247,9 @@ impl ClientStats {
         }
     }
 
-    /// Received video bitrate in Mbit/s over the measurement window.
+    /// Received video bitrate in Mbit/s over the network-counter window.
     pub fn mbps(&self) -> f64 {
-        let secs = self.elapsed.as_secs_f64();
+        let secs = self.net_elapsed.as_secs_f64();
         if secs > 0.0 {
             self.net.video_bytes as f64 * 8.0 / secs / 1e6
         } else {
@@ -277,12 +289,13 @@ impl fmt::Display for ClientStats {
         )?;
         writeln!(
             f,
-            "packets       : {} video  {} after-complete  {} duplicate  {} malformed  {} foreign  (rcvbuf {} KB)",
+            "packets       : {} video  {} after-complete  {} duplicate  {} malformed  {} foreign  {} dropped-media  (rcvbuf {} KB)",
             self.net.video_packets,
             r.late_packets,
             r.duplicate_packets,
             r.malformed_packets,
             self.net.foreign_packets,
+            self.net.dropped_media_packets,
             self.net.video_rcvbuf / 1024
         )?;
         writeln!(
@@ -303,9 +316,18 @@ impl fmt::Display for ClientStats {
     }
 }
 
+/// Source of live cumulative network counters for the active session.
+type LiveNetSnapshot = Arc<dyn Fn() -> NetStats + Send + Sync>;
+
+/// Source of live cumulative reassembly counters for the active session.
+type LiveReassemblySnapshot = Arc<dyn Fn() -> ReassemblyStats + Send + Sync>;
+
 /// Mutable measurement state shared between the pipeline and the embedder.
 struct StatsState {
     started: Instant,
+    /// Frozen decoder-window elapsed duration after frame processing ends,
+    /// before cancellation/stop waits can extend the denominator.
+    elapsed_final: Option<Duration>,
     codec: Option<Codec>,
     resolution: (u32, u32),
     frames_decoded: u64,
@@ -315,10 +337,25 @@ struct StatsState {
     reassembly: ReassemblyStats,
     /// Counter baselines taken at the last reset (the sources are cumulative).
     reassembly_base: ReassemblyStats,
+    /// Live counter source for reassembly snapshots/reset boundaries.
+    live_reassembly: Option<LiveReassemblySnapshot>,
     net: NetStats,
     net_base: NetStats,
+    /// Start of the network bytes/bitrate window (installed source baseline).
+    net_started: Instant,
+    /// Frozen final network window length after workers stop (before /cancel).
+    net_elapsed_final: Option<Duration>,
+    /// Live counter source for capturing a consistent reset baseline.
+    live_net: Option<LiveNetSnapshot>,
     rtt: Duration,
+    /// Cumulative audio drops reported by the pipeline.
     audio_dropped: u64,
+    /// Outcome of teardown cancellation, populated after shutdown returns.
+    host_cancel_status: session::ShutdownCancelStatus,
+    /// Audio-drop baseline captured at the last reset/start boundary.
+    audio_dropped_base: u64,
+    /// Live cumulative audio-drop counter for capturing that boundary.
+    live_audio: Option<Arc<AtomicU64>>,
     receive: LatencySeries,
     queue: LatencySeries,
     decode: LatencySeries,
@@ -336,8 +373,10 @@ struct StatsState {
 
 impl StatsState {
     fn new() -> Self {
+        let now = Instant::now();
         Self {
-            started: Instant::now(),
+            started: now,
+            elapsed_final: None,
             codec: None,
             resolution: (0, 0),
             frames_decoded: 0,
@@ -346,10 +385,17 @@ impl StatsState {
             decoder_lag: [0; 4],
             reassembly: ReassemblyStats::default(),
             reassembly_base: ReassemblyStats::default(),
+            live_reassembly: None,
             net: NetStats::default(),
             net_base: NetStats::default(),
+            net_started: now,
+            net_elapsed_final: None,
+            live_net: None,
             rtt: Duration::ZERO,
             audio_dropped: 0,
+            host_cancel_status: session::ShutdownCancelStatus::NotAttempted,
+            audio_dropped_base: 0,
+            live_audio: None,
             receive: LatencySeries::new(),
             queue: LatencySeries::new(),
             decode: LatencySeries::new(),
@@ -364,24 +410,192 @@ impl StatsState {
         }
     }
 
-    fn reset(&mut self) {
+    fn install_live_net(&mut self, snapshot: LiveNetSnapshot) {
+        let net_started = Instant::now();
+        let initial = {
+            let snapshot: &(dyn Fn() -> NetStats + Send + Sync) = &*snapshot;
+            snapshot()
+        };
+        self.net = initial;
+        self.net_base = initial;
+        self.net_started = net_started;
+        self.net_elapsed_final = None;
+        self.live_net = Some(snapshot);
+    }
+
+    fn set_live_net(&mut self, handle: session::NetStatsHandle) {
+        let snapshot: LiveNetSnapshot = Arc::new(move || handle.snapshot());
+        self.install_live_net(snapshot);
+    }
+
+    fn set_live_audio(&mut self, handle: Arc<AtomicU64>) {
+        let current = handle.load(Ordering::Relaxed);
+        self.audio_dropped = current;
+        self.audio_dropped_base = current;
+        self.live_audio = Some(handle);
+    }
+
+    fn set_live_reassembly(&mut self, snapshot: LiveReassemblySnapshot) {
+        let current = {
+            let snapshot: &(dyn Fn() -> ReassemblyStats + Send + Sync) = &*snapshot;
+            snapshot()
+        };
+        self.reassembly = current;
+        self.reassembly_base = current;
+        self.live_reassembly = Some(snapshot);
+    }
+
+    fn sample_reassembly(
+        live: &Option<LiveReassemblySnapshot>,
+        fallback: ReassemblyStats,
+    ) -> ReassemblyStats {
+        match live {
+            Some(snapshot) => {
+                let snapshot: &(dyn Fn() -> ReassemblyStats + Send + Sync) = &**snapshot;
+                snapshot()
+            }
+            None => fallback,
+        }
+    }
+
+    /// Publish the frozen final counters captured after the session workers
+    /// stop: network, reassembly, and dropped audio share this one update so a
+    /// snapshot taken between teardown and the next periodic refresh sees the
+    /// same final sample across all cumulative counters. Clearing the live
+    /// reassembly source makes later snapshots use this frozen sample against
+    /// the reset/start baseline, just like the network and audio counters.
+    fn freeze_elapsed(&mut self) {
+        if self.elapsed_final.is_none() {
+            self.elapsed_final = Some(self.started.elapsed());
+        }
+    }
+
+    fn publish_final(
+        &mut self,
+        final_stats: session::ShutdownNetStats,
+        reassembly: ReassemblyStats,
+        audio_dropped: u64,
+    ) {
+        self.freeze_elapsed();
+        self.net = final_stats.net;
+        self.reassembly = reassembly;
+        self.audio_dropped = audio_dropped;
+        self.net_elapsed_final = Some(
+            final_stats
+                .captured_at
+                .saturating_duration_since(self.net_started),
+        );
+        self.live_net = None;
+        self.live_reassembly = None;
+        self.live_audio = None;
+    }
+
+    /// Reset the decoder-readiness window (elapsed, frames, reassembly, audio,
+    /// latency series) while preserving the network baseline/current snapshot
+    /// and network-window timestamp established when the live source was
+    /// installed.
+    fn reset_for_start(&mut self) {
         let (codec, resolution, rtt) = (self.codec, self.resolution, self.rtt);
-        let (reassembly, net) = (self.reassembly, self.net);
+        let (net, net_base, net_started, live_net) = (
+            self.net,
+            self.net_base,
+            self.net_started,
+            self.live_net.clone(),
+        );
+        let live_audio = self.live_audio.clone();
+        let audio_dropped = match &live_audio {
+            Some(handle) => handle.load(Ordering::Relaxed),
+            None => self.audio_dropped,
+        };
+        let live_reassembly = self.live_reassembly.clone();
+        // Start with a fresh reassembly window: sample the live producer at
+        // this boundary (or zero when no live source is installed) so both
+        // current and baseline match the reset instant.
+        let reassembly = Self::sample_reassembly(&live_reassembly, ReassemblyStats::default());
         *self = Self::new();
         self.codec = codec;
         self.resolution = resolution;
         self.rtt = rtt;
         self.reassembly = reassembly;
         self.reassembly_base = reassembly;
+        self.live_reassembly = live_reassembly;
+        self.net = net;
+        self.net_base = net_base;
+        self.net_started = net_started;
+        self.live_net = live_net;
+        self.audio_dropped = audio_dropped;
+        self.audio_dropped_base = audio_dropped;
+        self.live_audio = live_audio;
+    }
+
+    fn reset(&mut self) {
+        let (codec, resolution, rtt) = (self.codec, self.resolution, self.rtt);
+        // Teardown outcome is lifecycle state, not a measurement counter;
+        // preserving it keeps a completed Attempted/NotSent result visible
+        // across a stats reset.
+        let host_cancel_status = self.host_cancel_status;
+        let (live_net, live_reassembly, live_audio) = (
+            self.live_net.clone(),
+            self.live_reassembly.clone(),
+            self.live_audio.clone(),
+        );
+        // Capture the live counters and network timestamp at the reset
+        // boundary, not the stale periodic-refresh sample, and use that same
+        // approximate live snapshot for both current and baseline. Its fields
+        // are independent relaxed-atomic loads with no fixed skew guarantee.
+        let net_started = Instant::now();
+        let net = match &live_net {
+            Some(snapshot) => {
+                let snapshot: &(dyn Fn() -> NetStats + Send + Sync) = &**snapshot;
+                snapshot()
+            }
+            None => self.net,
+        };
+        let reassembly = Self::sample_reassembly(&live_reassembly, self.reassembly);
+        let audio_dropped = match &live_audio {
+            Some(handle) => handle.load(Ordering::Relaxed),
+            None => self.audio_dropped,
+        };
+        *self = Self::new();
+        self.codec = codec;
+        self.resolution = resolution;
+        self.rtt = rtt;
+        self.reassembly = reassembly;
+        self.reassembly_base = reassembly;
+        self.live_reassembly = live_reassembly;
         self.net = net;
         self.net_base = net;
+        self.net_started = net_started;
+        self.live_net = live_net;
+        self.audio_dropped = audio_dropped;
+        self.audio_dropped_base = audio_dropped;
+        self.live_audio = live_audio;
+        self.host_cancel_status = host_cancel_status;
     }
 
     fn snapshot(&self) -> ClientStats {
-        let (r, b) = (&self.reassembly, &self.reassembly_base);
-        let (n, nb) = (&self.net, &self.net_base);
+        // While a session is live, read its current cumulative reassembly
+        // counters so packets processed since the last periodic refresh are
+        // included; after shutdown the stored final sample is authoritative.
+        let reassembly = Self::sample_reassembly(&self.live_reassembly, self.reassembly);
+        let (r, b) = (&reassembly, &self.reassembly_base);
+        // While a session is live, read its current cumulative counters so
+        // drops since the last periodic refresh are included. After shutdown
+        // the stored final sample is authoritative.
+        let net = match &self.live_net {
+            Some(snapshot) => {
+                let snapshot: &(dyn Fn() -> NetStats + Send + Sync) = &**snapshot;
+                snapshot()
+            }
+            None => self.net,
+        };
+        let (n, nb) = (&net, &self.net_base);
+        let net_elapsed = self
+            .net_elapsed_final
+            .unwrap_or_else(|| self.net_started.elapsed());
         ClientStats {
-            elapsed: self.started.elapsed(),
+            elapsed: self.elapsed_final.unwrap_or_else(|| self.started.elapsed()),
+            net_elapsed,
             codec: self.codec,
             resolution: self.resolution,
             frames_decoded: self.frames_decoded,
@@ -404,11 +618,13 @@ impl StatsState {
                 video_bytes: n.video_bytes - nb.video_bytes,
                 audio_packets: n.audio_packets - nb.audio_packets,
                 foreign_packets: n.foreign_packets - nb.foreign_packets,
+                dropped_media_packets: n.dropped_media_packets - nb.dropped_media_packets,
                 video_rcvbuf: n.video_rcvbuf,
                 audio_rcvbuf: n.audio_rcvbuf,
             },
             rtt: self.rtt,
-            audio_dropped: self.audio_dropped,
+            host_cancel_status: self.host_cancel_status,
+            audio_dropped: self.audio_dropped.saturating_sub(self.audio_dropped_base),
             receive: self.receive.summary(),
             queue: self.queue.summary(),
             decode: self.decode.summary(),
@@ -627,6 +843,8 @@ impl Client {
     }
 
     /// Start a fresh measurement window (e.g. after the stream has settled).
+    /// The final teardown outcome `host_cancel_status` is lifecycle state, not
+    /// a measurement counter, so it is preserved across this reset.
     pub fn reset_stats(&self) {
         if let Ok(mut st) = self.stats.lock() {
             st.reset();
@@ -652,13 +870,19 @@ impl Client {
     }
 
     /// End the session and wait for the pipeline to finish tearing down (which
-    /// tells the host to stop the stream). Dropping the client also ends the
-    /// session, but without waiting.
-    pub fn stop(mut self) {
+    /// tells the host to stop the stream), then return the final stats snapshot.
+    /// A queued startup lease wait is cancelled promptly; other startup errors
+    /// (including attachment contention requiring host reconciliation) are still
+    /// preserved and reported. The returned `ClientStats` includes the frozen
+    /// counters and the final `host_cancel_status` once the join completes;
+    /// callers may ignore it. Dropping the client also ends the session, but
+    /// without waiting.
+    pub fn stop(mut self) -> ClientStats {
         self.stop.store(true, Ordering::Release);
         if let Some(t) = self.thread.take() {
             let _ = t.join();
         }
+        self.stats()
     }
 }
 
@@ -814,133 +1038,194 @@ impl Pipeline {
             .unwrap_or(Codec::Hevc);
 
         let (launch_cfg, announce_cfg) = stream_configs(cfg);
-        let (events_tx, events) = std::sync::mpsc::channel::<SessionEvent>();
-        let sess = StreamSession::start(
+        let (events_tx, events) = session::event_channel();
+        let mut sess = match StreamSession::start_with_cancel(
             client,
             &cfg.host,
             &app,
             &launch_cfg,
             &announce_cfg,
             events_tx,
-        )
-        .map_err(|e| format!("session start: {e}"))?;
+            || self.stop.load(Ordering::Acquire),
+        ) {
+            Ok(sess) => sess,
+            Err(e) if session::is_startup_lease_cancelled(&e) => return Ok(()),
+            Err(e) => return Err(format!("session start: {e}")),
+        };
+        if let Ok(mut st) = self.stats.lock() {
+            st.set_live_net(sess.net_handle());
+        }
         let control = sess.control();
         let _ = self.control.set(control.clone());
 
-        let mut decoder = self.make_decoder(codec)?;
         // Gate on keyframes: start at the first keyframe, and after a lost frame
         // withhold everything that depends on it until the next keyframe.
+        // Reassembly and dropped-audio counters live outside the streaming
+        // closure so teardown can publish their final values alongside the
+        // frozen network sample, including on early-exit paths.
         let mut dep = Depacketizer::new(codec).gate_on_keyframes(true);
-
+        // Publish depacketizer counters after every push so reset/snapshot see
+        // the live reassembly producer instead of the last periodic sample.
+        let reassembly = Arc::new(Mutex::new(dep.stats()));
+        let audio_dropped = Arc::new(AtomicU64::new(0));
         if let Ok(mut st) = self.stats.lock() {
-            st.reset();
-            st.codec = Some(codec);
+            let source = reassembly.clone();
+            let snapshot: LiveReassemblySnapshot =
+                Arc::new(move || *source.lock().unwrap_or_else(|e| e.into_inner()));
+            st.set_live_reassembly(snapshot);
+            st.set_live_audio(audio_dropped.clone());
         }
 
-        let mut submitted: VecDeque<Submitted> = VecDeque::with_capacity(8);
-        let mut transit = TransitTracker::new();
-        let mut keyframes = KeyframeRequester::new(cfg.fps);
-        let mut consecutive_errors = 0u32;
-        let mut last_decoded: Option<u32> = None;
-        let mut loss_window = 0i32;
-        let mut last_loss_report = Instant::now();
-        let mut audio_dropped = 0u64;
+        let outcome = (|| -> Result<(), String> {
+            let mut decoder = self.make_decoder(codec)?;
 
-        loop {
-            if self.stop.load(Ordering::Acquire) {
-                return Ok(());
+            if let Ok(mut st) = self.stats.lock() {
+                st.reset_for_start();
+                st.codec = Some(codec);
             }
-            let event = match events.recv_timeout(IDLE_TICK) {
-                Ok(ev) => Some(ev),
-                Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
-                Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
-                    return Err("the stream ended".into());
+
+            let mut submitted: VecDeque<Submitted> = VecDeque::with_capacity(8);
+            let mut transit = TransitTracker::new();
+            let mut keyframes = KeyframeRequester::new(cfg.fps);
+            let mut consecutive_errors = 0u32;
+            let mut last_decoded: Option<u32> = None;
+            let mut loss_window = 0i32;
+            let mut last_loss_report = Instant::now();
+
+            loop {
+                if self.stop.load(Ordering::Acquire) {
+                    return Ok(());
                 }
-            };
-            match event {
-                Some(SessionEvent::Video { at, data }) => {
-                    let au = dep.push_at(&data, at);
-                    sess.recycle(data);
-                    if let Some(loss) = dep.take_loss() {
-                        loss_window = loss_window.saturating_add(loss.frames() as i32);
-                        keyframes.need();
+                let event = match events.recv_timeout(IDLE_TICK) {
+                    Ok(ev) => Some(ev),
+                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => {
+                        return Err("the stream ended".into());
                     }
-                    if let Some(au) = au {
-                        if au.is_keyframe {
-                            keyframes.satisfied();
+                };
+                match event {
+                    Some(SessionEvent::Video { at, data }) => {
+                        let au = {
+                            // Hold the live snapshot lock across the push so a
+                            // concurrent reset samples either before this packet
+                            // or after its counters, with no stale baseline gap.
+                            let mut snapshot = reassembly.lock().unwrap_or_else(|e| e.into_inner());
+                            let au = dep.push_at(&data, at);
+                            *snapshot = dep.stats();
+                            au
+                        };
+                        sess.recycle(data);
+                        if let Some(loss) = dep.take_loss() {
+                            loss_window = loss_window.saturating_add(loss.frames() as i32);
+                            keyframes.need();
                         }
-                        let ok = self.decode(
-                            &mut *decoder,
-                            au,
-                            &mut submitted,
-                            &mut transit,
-                            &mut last_decoded,
-                        );
-                        match ok {
-                            DecodeOutcome::Published => {
-                                consecutive_errors = 0;
-                                if !self.notify.frame() {
-                                    return Ok(()); // embedder dropped the client
-                                }
+                        if let Some(au) = au {
+                            if au.is_keyframe {
+                                keyframes.satisfied();
                             }
-                            DecodeOutcome::NoOutput => consecutive_errors = 0,
-                            DecodeOutcome::Failed => {
-                                consecutive_errors += 1;
-                                if consecutive_errors >= DECODE_ERROR_STREAK {
-                                    // The decoder has lost its references: stop
-                                    // feeding it predicted frames and re-key.
-                                    dep.require_keyframe();
-                                    keyframes.need();
+                            let ok = self.decode(
+                                &mut *decoder,
+                                au,
+                                &mut submitted,
+                                &mut transit,
+                                &mut last_decoded,
+                            );
+                            match ok {
+                                DecodeOutcome::Published => {
                                     consecutive_errors = 0;
+                                    if !self.notify.frame() {
+                                        return Ok(()); // embedder dropped the client
+                                    }
+                                }
+                                DecodeOutcome::NoOutput => consecutive_errors = 0,
+                                DecodeOutcome::Failed => {
+                                    consecutive_errors += 1;
+                                    if consecutive_errors >= DECODE_ERROR_STREAK {
+                                        // The decoder has lost its references: stop
+                                        // feeding it predicted frames and re-key.
+                                        dep.require_keyframe();
+                                        keyframes.need();
+                                        consecutive_errors = 0;
+                                    }
                                 }
                             }
-                        }
-                    } else if dep.awaiting_keyframe() && dep.stats().frames_skipped > 0 {
-                        // Complete frames are being withheld: only a keyframe
-                        // gets the picture moving again.
-                        keyframes.need();
-                    }
-                }
-                Some(SessionEvent::Audio { data, .. }) => {
-                    if let Some(tx) = &self.audio_tx {
-                        match tx.try_send(data) {
-                            Ok(()) => {}
-                            Err(TrySendError::Full(_)) => audio_dropped += 1,
-                            Err(TrySendError::Disconnected(_)) => {}
+                        } else if dep.awaiting_keyframe() && dep.stats().frames_skipped > 0 {
+                            // Complete frames are being withheld: only a keyframe
+                            // gets the picture moving again.
+                            keyframes.need();
                         }
                     }
+                    Some(SessionEvent::Audio { data, .. }) => {
+                        if let Some(tx) = &self.audio_tx {
+                            match tx.try_send(data) {
+                                Ok(()) => {}
+                                Err(TrySendError::Full(_)) => {
+                                    audio_dropped.fetch_add(1, Ordering::Relaxed);
+                                }
+                                Err(TrySendError::Disconnected(_)) => {}
+                            }
+                        }
+                    }
+                    Some(SessionEvent::Disconnected(why)) => return Err(why),
+                    None => {}
                 }
-                Some(SessionEvent::Disconnected(why)) => return Err(why),
-                None => {}
-            }
 
-            let now = Instant::now();
-            let rtt = control.rtt();
-            if keyframes.due(now, rtt) {
-                control.request_idr();
-                if let Ok(mut st) = self.stats.lock() {
-                    st.keyframe_requests += 1;
+                let now = Instant::now();
+                let rtt = control.rtt();
+                if keyframes.due(now, rtt) {
+                    control.request_idr();
+                    if let Ok(mut st) = self.stats.lock() {
+                        st.keyframe_requests += 1;
+                    }
+                }
+                // Periodic LOSS_STATS to the host (drives its link estimator) and a
+                // refresh of the cumulative counters the snapshot reads.
+                let since = now.saturating_duration_since(last_loss_report);
+                if since >= LOSS_REPORT_INTERVAL {
+                    control.send_loss_stats(
+                        loss_window,
+                        since.as_millis() as i32,
+                        last_decoded.unwrap_or(0) as i32,
+                    );
+                    loss_window = 0;
+                    last_loss_report = now;
+                    if let Ok(mut st) = self.stats.lock() {
+                        st.reassembly = dep.stats();
+                        st.net = sess.net_stats();
+                        st.rtt = rtt;
+                        st.audio_dropped = audio_dropped.load(Ordering::Relaxed);
+                    }
                 }
             }
-            // Periodic LOSS_STATS to the host (drives its link estimator) and a
-            // refresh of the cumulative counters the snapshot reads.
-            let since = now.saturating_duration_since(last_loss_report);
-            if since >= LOSS_REPORT_INTERVAL {
-                control.send_loss_stats(
-                    loss_window,
-                    since.as_millis() as i32,
-                    last_decoded.unwrap_or(0) as i32,
-                );
-                loss_window = 0;
-                last_loss_report = now;
-                if let Ok(mut st) = self.stats.lock() {
-                    st.reassembly = dep.stats();
-                    st.net = sess.net_stats();
-                    st.rtt = rtt;
-                    st.audio_dropped = audio_dropped;
-                }
-            }
+        })();
+
+        // Freeze the decoder-window duration as soon as frame processing ends,
+        // before worker joins or cancellation waits can extend the denominator.
+        if let Ok(mut st) = self.stats.lock() {
+            st.freeze_elapsed();
         }
+        // Join media/control workers, publish the frozen final counters under
+        // the stats lock before host cancellation is requested, and then issue
+        // cancellation atomically inside the same session call so the handle
+        // cannot be replaced between teardown and /cancel. Stats stop at
+        // worker-stop time even while /cancel is pending. Drop the session
+        // before publishing the final cancel status so no later Drop can change
+        // the teardown decision after it is observed. The Stopped notification
+        // is sent after this teardown finishes.
+        let shutdown_stats = sess.shutdown_with(|final_stats| {
+            if let Ok(mut st) = self.stats.lock() {
+                st.publish_final(
+                    final_stats,
+                    dep.stats(),
+                    audio_dropped.load(Ordering::Relaxed),
+                );
+            }
+        });
+        drop(sess);
+        if let Ok(mut st) = self.stats.lock() {
+            st.host_cancel_status = shutdown_stats.cancel_status;
+        }
+        outcome
     }
 
     /// Decode one access unit, publish the resulting frame, record its timeline.
@@ -1138,18 +1423,534 @@ mod tests {
         let mut st = StatsState::new();
         st.reassembly.frames_lost = 7;
         st.net.video_packets = 1000;
+        st.net.dropped_media_packets = 5;
         st.net.video_rcvbuf = 4096;
         st.frames_decoded = 50;
         st.receive.record_us(900);
         st.reset();
         st.reassembly.frames_lost = 9; // two more since the reset
         st.net.video_packets = 1300;
+        st.net.dropped_media_packets = 9;
         let snap = st.snapshot();
         assert_eq!(snap.reassembly.frames_lost, 2);
         assert_eq!(snap.net.video_packets, 300);
+        assert_eq!(snap.net.dropped_media_packets, 4);
         assert_eq!(snap.net.video_rcvbuf, 4096, "a size, not a counter");
         assert_eq!(snap.frames_decoded, 0);
         assert_eq!(snap.receive.count, 0);
+    }
+
+    #[test]
+    fn start_reset_preserves_live_net_baseline_from_install() {
+        let live = Arc::new(Mutex::new(NetStats {
+            video_packets: 10,
+            dropped_media_packets: 5,
+            ..NetStats::default()
+        }));
+        let mut st = StatsState::new();
+        st.frames_decoded = 99;
+        st.audio_dropped = 4;
+        st.reassembly.frames_lost = 3;
+        {
+            let live = live.clone();
+            let snapshot: LiveNetSnapshot = Arc::new(move || *live.lock().unwrap());
+            st.install_live_net(snapshot);
+        }
+        // Baseline fixed at install (10 / 5), before any startup drops.
+        assert_eq!(st.snapshot().net.video_packets, 0);
+        assert_eq!(st.snapshot().net.dropped_media_packets, 0);
+
+        {
+            let mut live = live.lock().unwrap();
+            live.video_packets = 12;
+            live.dropped_media_packets = 7;
+        }
+        let preserved_net_started = Instant::now();
+        st.net_started = preserved_net_started;
+        let before_reset = Instant::now();
+        st.started = before_reset;
+        // Startup drops are visible before decoder readiness.
+        let before_start = st.snapshot();
+        assert_eq!(before_start.net.video_packets, 2);
+        assert_eq!(before_start.net.dropped_media_packets, 2);
+
+        st.reset_for_start();
+        assert_eq!(
+            st.net_started, preserved_net_started,
+            "start reset preserves network window timestamp"
+        );
+        assert!(st.started >= before_reset, "decoder window elapsed resets");
+        let after_start = st.snapshot();
+        assert_eq!(after_start.frames_decoded, 0);
+        assert_eq!(after_start.audio_dropped, 0);
+        assert_eq!(after_start.reassembly.frames_lost, 0);
+        // Decoder-readiness reset keeps the install-time net baseline and
+        // still includes startup drops.
+        assert_eq!(after_start.net.video_packets, 2);
+        assert_eq!(after_start.net.dropped_media_packets, 2);
+
+        {
+            let mut live = live.lock().unwrap();
+            live.video_packets = 15;
+            live.dropped_media_packets = 9;
+        }
+        let later = st.snapshot();
+        assert_eq!(later.net.video_packets, 5);
+        assert_eq!(later.net.dropped_media_packets, 4);
+
+        let captured_at = st.net_started + Duration::from_secs(1);
+        st.publish_final(
+            session::ShutdownNetStats {
+                net: NetStats {
+                    video_packets: 15,
+                    dropped_media_packets: 9,
+                    ..NetStats::default()
+                },
+                captured_at,
+                cancel_status: session::ShutdownCancelStatus::NotAttempted,
+            },
+            ReassemblyStats::default(),
+            0,
+        );
+        let final_snap = st.snapshot();
+        assert_eq!(final_snap.net.video_packets, 5);
+        assert_eq!(final_snap.net.dropped_media_packets, 4);
+        assert!(
+            final_snap.net_elapsed >= Duration::from_millis(999)
+                && final_snap.net_elapsed <= Duration::from_millis(1001)
+        );
+    }
+
+    #[test]
+    fn reset_uses_live_net_boundary_not_last_refresh() {
+        let live = Arc::new(Mutex::new(NetStats {
+            video_packets: 10,
+            dropped_media_packets: 5,
+            ..NetStats::default()
+        }));
+        let mut st = StatsState::new();
+        // Stale periodic-refresh sample: live counters were already higher.
+        st.net = NetStats {
+            video_packets: 7,
+            dropped_media_packets: 3,
+            ..NetStats::default()
+        };
+        {
+            let live = live.clone();
+            let snapshot: LiveNetSnapshot = Arc::new(move || *live.lock().unwrap());
+            st.live_net = Some(snapshot);
+        }
+        let before_reset = Instant::now();
+        st.started = before_reset;
+        st.net_started = before_reset;
+        st.reset();
+        assert!(st.started >= before_reset, "decoder window elapsed resets");
+        assert!(st.net_started >= before_reset, "network window resets");
+        let at_reset = st.snapshot();
+        assert_eq!(at_reset.net.video_packets, 0);
+        assert_eq!(at_reset.net.dropped_media_packets, 0);
+        assert!(st.live_net.is_some(), "reset preserves the live source");
+
+        {
+            let mut live = live.lock().unwrap();
+            live.video_packets = 12;
+            live.dropped_media_packets = 9;
+        }
+        // Snapshot reads live counters even before the next periodic refresh.
+        let snap = st.snapshot();
+        assert_eq!(snap.net.video_packets, 2);
+        assert_eq!(snap.net.dropped_media_packets, 4);
+    }
+
+    #[test]
+    fn reset_uses_live_reassembly_boundary_not_last_refresh() {
+        let live = Arc::new(Mutex::new(ReassemblyStats {
+            packets: 20,
+            frames_lost: 10,
+            ..ReassemblyStats::default()
+        }));
+        let mut st = StatsState::new();
+        {
+            let live = live.clone();
+            let snapshot: LiveReassemblySnapshot = Arc::new(move || *live.lock().unwrap());
+            st.set_live_reassembly(snapshot);
+        }
+        // The producer advances after the last periodic refresh, leaving the
+        // stored refresh sample stale.
+        {
+            let mut live = live.lock().unwrap();
+            live.packets = 30;
+            live.frames_lost = 12;
+        }
+        st.reassembly = ReassemblyStats {
+            packets: 25,
+            frames_lost: 4,
+            ..ReassemblyStats::default()
+        };
+        let before_reset = Instant::now();
+        st.started = before_reset;
+        st.reset();
+        assert!(st.started >= before_reset, "decoder window elapsed resets");
+        let at_reset = st.snapshot();
+        assert_eq!(at_reset.reassembly.packets, 0);
+        assert_eq!(at_reset.reassembly.frames_lost, 0);
+        assert!(
+            st.live_reassembly.is_some(),
+            "reset preserves the live source"
+        );
+
+        {
+            let mut live = live.lock().unwrap();
+            live.packets = 33;
+            live.frames_lost = 13;
+        }
+        // Snapshot reads the live reassembly source even before the next
+        // periodic refresh, relative to the live reset boundary.
+        let snap = st.snapshot();
+        assert_eq!(snap.reassembly.packets, 3);
+        assert_eq!(snap.reassembly.frames_lost, 1);
+    }
+
+    #[test]
+    fn start_reset_samples_live_reassembly_boundary() {
+        let live = Arc::new(Mutex::new(ReassemblyStats {
+            packets: 6,
+            frames_lost: 2,
+            ..ReassemblyStats::default()
+        }));
+        let mut st = StatsState::new();
+        st.reassembly = ReassemblyStats {
+            packets: 4,
+            frames_lost: 1,
+            ..ReassemblyStats::default()
+        };
+        {
+            let live = live.clone();
+            let snapshot: LiveReassemblySnapshot = Arc::new(move || *live.lock().unwrap());
+            st.set_live_reassembly(snapshot);
+        }
+        {
+            let mut live = live.lock().unwrap();
+            live.packets = 8;
+            live.frames_lost = 3;
+        }
+        st.reset_for_start();
+        let at_start = st.snapshot();
+        assert_eq!(at_start.reassembly.packets, 0);
+        assert_eq!(at_start.reassembly.frames_lost, 0);
+        assert!(
+            st.live_reassembly.is_some(),
+            "start reset preserves the live source"
+        );
+
+        {
+            let mut live = live.lock().unwrap();
+            live.packets = 10;
+            live.frames_lost = 4;
+        }
+        let snap = st.snapshot();
+        assert_eq!(snap.reassembly.packets, 2);
+        assert_eq!(snap.reassembly.frames_lost, 1);
+    }
+
+    #[test]
+    fn final_reassembly_publish_honors_reset_boundary() {
+        let live = Arc::new(Mutex::new(ReassemblyStats {
+            packets: 10,
+            frames_lost: 5,
+            ..ReassemblyStats::default()
+        }));
+        let mut st = StatsState::new();
+        {
+            let live = live.clone();
+            let snapshot: LiveReassemblySnapshot = Arc::new(move || *live.lock().unwrap());
+            st.set_live_reassembly(snapshot);
+        }
+        {
+            let mut live = live.lock().unwrap();
+            live.packets = 12;
+            live.frames_lost = 8;
+        }
+        st.reset(); // baseline 12 / 8
+        assert_eq!(st.snapshot().reassembly.frames_lost, 0);
+
+        // Counters advance after the reset; the stored periodic sample lags.
+        {
+            let mut live = live.lock().unwrap();
+            live.packets = 20;
+            live.frames_lost = 11;
+        }
+        st.reassembly = ReassemblyStats {
+            packets: 17,
+            frames_lost: 9,
+            ..ReassemblyStats::default()
+        };
+        let before_final = st.snapshot();
+        assert_eq!(before_final.reassembly.packets, 8);
+        assert_eq!(before_final.reassembly.frames_lost, 3);
+
+        let net_started = Instant::now();
+        st.net_started = net_started;
+        st.publish_final(
+            session::ShutdownNetStats {
+                net: NetStats::default(),
+                captured_at: net_started,
+                cancel_status: session::ShutdownCancelStatus::NotAttempted,
+            },
+            ReassemblyStats {
+                packets: 21,
+                frames_lost: 12,
+                ..ReassemblyStats::default()
+            },
+            0,
+        );
+        // Mutating the producer after final publish must not affect stats.
+        {
+            let mut live = live.lock().unwrap();
+            live.packets = 99;
+            live.frames_lost = 99;
+        }
+        assert!(st.live_reassembly.is_none());
+        let snap = st.snapshot();
+        assert_eq!(snap.reassembly.packets, 9);
+        assert_eq!(snap.reassembly.frames_lost, 4);
+        let again = st.snapshot();
+        assert_eq!(again.reassembly.packets, 9);
+        assert_eq!(again.reassembly.frames_lost, 4);
+    }
+
+    #[test]
+    fn final_net_publish_after_worker_stop_keeps_last_drops() {
+        let live = Arc::new(Mutex::new(NetStats {
+            video_packets: 10,
+            dropped_media_packets: 5,
+            ..NetStats::default()
+        }));
+        let mut st = StatsState::new();
+        {
+            let live = live.clone();
+            let snapshot: LiveNetSnapshot = Arc::new(move || *live.lock().unwrap());
+            st.live_net = Some(snapshot);
+        }
+        st.reset(); // baseline 10 / 5
+                    // Last periodic refresh before shutdown saw stale values.
+        st.net = NetStats {
+            video_packets: 11,
+            dropped_media_packets: 6,
+            ..NetStats::default()
+        };
+        st.reassembly.frames_lost = 1;
+        st.audio_dropped = 1;
+        // Final snapshot after media workers stopped captures teardown drops,
+        // with the network window frozen at worker-stop time (before /cancel)
+        // and reassembly/audio dropped counters final as well.
+        let net_started = Instant::now();
+        st.net_started = net_started;
+        let captured_at = net_started + Duration::from_secs(2);
+        st.publish_final(
+            session::ShutdownNetStats {
+                net: NetStats {
+                    video_packets: 15,
+                    dropped_media_packets: 9,
+                    ..NetStats::default()
+                },
+                captured_at,
+                cancel_status: session::ShutdownCancelStatus::NotAttempted,
+            },
+            ReassemblyStats {
+                frames_lost: 7,
+                ..ReassemblyStats::default()
+            },
+            4,
+        );
+        {
+            let mut live = live.lock().unwrap();
+            live.video_packets = 99;
+            live.dropped_media_packets = 99;
+        }
+        assert!(st.live_net.is_none());
+        let snap = st.snapshot();
+        assert_eq!(snap.net.video_packets, 5);
+        assert_eq!(snap.net.dropped_media_packets, 4);
+        assert_eq!(snap.reassembly.frames_lost, 7);
+        assert_eq!(snap.audio_dropped, 4);
+        assert!(
+            snap.net_elapsed >= Duration::from_millis(1999)
+                && snap.net_elapsed <= Duration::from_millis(2001)
+        );
+        let again = st.snapshot();
+        assert_eq!(again.net_elapsed, snap.net_elapsed);
+        assert_eq!(again.mbps(), snap.mbps());
+        assert_eq!(again.reassembly.frames_lost, 7);
+        assert_eq!(again.audio_dropped, 4);
+    }
+
+    #[test]
+    fn audio_drop_final_publish_honors_reset_boundary() {
+        let audio = Arc::new(AtomicU64::new(0));
+        let mut st = StatsState::new();
+        st.set_live_audio(audio.clone());
+        assert_eq!(st.snapshot().audio_dropped, 0);
+
+        // Pre-reset drops, including ones after the last periodic refresh.
+        audio.store(3, Ordering::Relaxed);
+        audio.store(5, Ordering::Relaxed);
+        st.reset();
+        assert_eq!(st.snapshot().audio_dropped, 0);
+
+        let net_started = Instant::now();
+        st.net_started = net_started;
+        st.publish_final(
+            session::ShutdownNetStats {
+                net: NetStats::default(),
+                captured_at: net_started,
+                cancel_status: session::ShutdownCancelStatus::NotAttempted,
+            },
+            ReassemblyStats::default(),
+            5,
+        );
+        assert_eq!(
+            st.snapshot().audio_dropped,
+            0,
+            "final publish must not reintroduce pre-reset drops"
+        );
+        assert!(st.live_audio.is_none());
+
+        // Drops after the reset boundary are retained in the final report.
+        let audio = Arc::new(AtomicU64::new(0));
+        let mut st = StatsState::new();
+        st.set_live_audio(audio.clone());
+        audio.store(3, Ordering::Relaxed);
+        audio.store(5, Ordering::Relaxed);
+        st.reset();
+        audio.store(7, Ordering::Relaxed);
+        let net_started = Instant::now();
+        st.net_started = net_started;
+        st.publish_final(
+            session::ShutdownNetStats {
+                net: NetStats::default(),
+                captured_at: net_started,
+                cancel_status: session::ShutdownCancelStatus::NotAttempted,
+            },
+            ReassemblyStats::default(),
+            7,
+        );
+        assert_eq!(st.snapshot().audio_dropped, 2);
+    }
+
+    #[test]
+    fn bitrate_uses_network_window_not_decoder_elapsed() {
+        let snap = ClientStats {
+            elapsed: Duration::from_secs(3600),
+            net_elapsed: Duration::from_secs(1),
+            net: NetStats {
+                video_bytes: 2_500_000,
+                ..NetStats::default()
+            },
+            ..ClientStats::default()
+        };
+        assert!(snap.net_elapsed < snap.elapsed);
+        let expected = snap.net.video_bytes as f64 * 8.0 / snap.net_elapsed.as_secs_f64() / 1e6;
+        let old_from_elapsed = snap.net.video_bytes as f64 * 8.0 / snap.elapsed.as_secs_f64() / 1e6;
+        assert!((snap.mbps() - expected).abs() < 1e-9);
+        assert!(
+            snap.mbps() > old_from_elapsed * 3.0,
+            "Mbps must use the network window ({expected}), not decoder elapsed ({old_from_elapsed})"
+        );
+
+        // Preserve the snapshot window check separately without backdating
+        // Instant: a computed final sample uses the frozen network window.
+        let mut st = StatsState::new();
+        let net_started = Instant::now();
+        st.net_started = net_started;
+        st.publish_final(
+            session::ShutdownNetStats {
+                net: NetStats {
+                    video_bytes: 2_500_000,
+                    ..NetStats::default()
+                },
+                captured_at: net_started + Duration::from_secs(1),
+                cancel_status: session::ShutdownCancelStatus::NotAttempted,
+            },
+            ReassemblyStats::default(),
+            0,
+        );
+        let snapshot = st.snapshot();
+        assert_eq!(snapshot.net_elapsed, Duration::from_secs(1));
+        assert_eq!(snapshot.net.video_bytes, 2_500_000);
+    }
+
+    #[test]
+    fn stop_returns_final_stats_after_pipeline_thread_joins() {
+        let stats = Arc::new(Mutex::new(StatsState::new()));
+        let thread_stats = stats.clone();
+        let thread = Some(thread::spawn(move || {
+            if let Ok(mut st) = thread_stats.lock() {
+                st.frames_decoded = 9;
+                st.host_cancel_status = session::ShutdownCancelStatus::Attempted;
+            }
+        }));
+        let client = Client {
+            latest: Arc::new(Mutex::new(None)),
+            event_rx: None,
+            frame_pending: Arc::new(AtomicBool::new(false)),
+            control: Arc::new(OnceLock::new()),
+            audio_rx: None,
+            shared: Default::default(),
+            stats,
+            stop: Arc::new(AtomicBool::new(false)),
+            thread,
+        };
+        let snap = client.stop();
+        assert_eq!(snap.frames_decoded, 9);
+        assert_eq!(
+            snap.host_cancel_status,
+            session::ShutdownCancelStatus::Attempted
+        );
+    }
+
+    #[test]
+    fn final_snapshot_uses_frozen_decoder_elapsed() {
+        let mut st = StatsState::new();
+        st.elapsed_final = Some(Duration::from_secs(2));
+        assert_eq!(st.snapshot().elapsed, Duration::from_secs(2));
+        st.freeze_elapsed();
+        assert_eq!(st.snapshot().elapsed, Duration::from_secs(2));
+        st.publish_final(
+            session::ShutdownNetStats {
+                net: NetStats::default(),
+                captured_at: Instant::now(),
+                cancel_status: session::ShutdownCancelStatus::NotAttempted,
+            },
+            ReassemblyStats::default(),
+            0,
+        );
+        assert_eq!(st.snapshot().elapsed, Duration::from_secs(2));
+        st.reset();
+        assert!(
+            st.snapshot().elapsed < Duration::from_secs(1),
+            "reset starts a fresh decoder window"
+        );
+    }
+
+    #[test]
+    fn snapshot_surfaces_host_cancel_status_and_reset_preserves_it() {
+        let mut st = StatsState::new();
+        assert_eq!(
+            st.snapshot().host_cancel_status,
+            session::ShutdownCancelStatus::NotAttempted
+        );
+        st.host_cancel_status = session::ShutdownCancelStatus::NotSent;
+        assert_eq!(
+            st.snapshot().host_cancel_status,
+            session::ShutdownCancelStatus::NotSent
+        );
+        st.reset();
+        assert_eq!(
+            st.snapshot().host_cancel_status,
+            session::ShutdownCancelStatus::NotSent,
+            "reset_stats must preserve the completed teardown cancel outcome"
+        );
     }
 
     #[test]
@@ -1158,5 +1959,6 @@ mod tests {
         let text = st.snapshot().to_string();
         assert!(text.contains("client total"));
         assert!(text.contains("decoder lag"));
+        assert!(text.contains("dropped-media"));
     }
 }
