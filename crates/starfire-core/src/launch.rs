@@ -424,19 +424,56 @@ fn parse_session(xml: &[u8], rikey: [u8; 16], rikey_id: i32) -> crate::Result<Se
     parse_session_attempt(xml, rikey, rikey_id).map_err(LaunchFailure::into_error)
 }
 
+/// Read the raw `<root status_code="...">` attribute text for launch
+/// classification. Kept launch-only so shared `parse_flat` u16 semantics and
+/// other callers are unchanged.
+fn parse_launch_status_code_text(xml: &[u8]) -> crate::Result<Option<String>> {
+    use rusty_xml_reader::{ReaderType, XmlTextReader};
+
+    let mut reader = XmlTextReader::xml_reader_for_memory(xml, None, None, 0)
+        .map_err(|e| crate::Error::Protocol(format!("launch XML: {e}")))?;
+    loop {
+        match reader.read() {
+            1 => {}
+            0 => return Ok(None),
+            _ => {
+                return Err(crate::Error::Protocol(
+                    "launch XML: malformed document".into(),
+                ))
+            }
+        }
+        if reader.node_type() == ReaderType::Element
+            && reader.local_name().as_deref() == Some("root")
+        {
+            return Ok(reader.get_attribute("status_code"));
+        }
+    }
+}
+
 fn parse_session_attempt(
     xml: &[u8],
     rikey: [u8; 16],
     rikey_id: i32,
 ) -> std::result::Result<Session, LaunchFailure> {
+    let raw_status = parse_launch_status_code_text(xml).map_err(LaunchFailure::Unconfirmed)?;
     let f = crate::xml::parse_flat(xml).map_err(LaunchFailure::Unconfirmed)?;
-    if f.status_code != Some(200) {
-        let err = crate::Error::Protocol(format!(
-            "launch failed: status {:?} {}",
-            f.status_code,
-            f.status_message.as_deref().unwrap_or("")
-        ));
-        return Err(match f.status_code {
+    let parsed_status = raw_status
+        .as_deref()
+        .and_then(|text| text.trim().parse::<i64>().ok());
+    if parsed_status != Some(200) {
+        let err = crate::Error::Protocol(match parsed_status {
+            Some(code) => format!(
+                "launch failed: status {} {}",
+                code,
+                f.status_message.as_deref().unwrap_or("")
+            ),
+            None => format!(
+                "launch failed: status {:?} {}",
+                raw_status,
+                f.status_message.as_deref().unwrap_or("")
+            ),
+        });
+        return Err(match parsed_status {
             Some(_) => LaunchFailure::Rejected(err),
             None => LaunchFailure::Unconfirmed(err),
         });
@@ -573,6 +610,25 @@ mod tests {
         match parse_session_attempt(xml, [0u8; 16], 0) {
             Err(LaunchFailure::Rejected(_)) => {}
             other => panic!("expected a definitive launch rejection, got {other:?}"),
+        }
+        let negative = br#"<root status_code="-1" status_message="failed"><gamesession>0</gamesession></root>"#;
+        match parse_session_attempt(negative, [0u8; 16], 0) {
+            Err(LaunchFailure::Rejected(_)) => {}
+            other => panic!("negative integer status must be a rejection, got {other:?}"),
+        }
+    }
+
+    #[test]
+    fn launch_missing_or_non_integer_status_remains_unconfirmed() {
+        let missing = br#"<root status_message="no status"><gamesession>0</gamesession></root>"#;
+        match parse_session_attempt(missing, [0u8; 16], 0) {
+            Err(LaunchFailure::Unconfirmed(_)) => {}
+            other => panic!("missing status must remain unconfirmed, got {other:?}"),
+        }
+        let non_integer = br#"<root status_code="not-an-int"><gamesession>0</gamesession></root>"#;
+        match parse_session_attempt(non_integer, [0u8; 16], 0) {
+            Err(LaunchFailure::Unconfirmed(_)) => {}
+            other => panic!("non-integer status must remain unconfirmed, got {other:?}"),
         }
     }
 
