@@ -306,12 +306,29 @@ impl<'a> StartupCancel<'a> {
 
     /// Perform the armed rollback once, returning `None` when incumbent gating
     /// skipped it. Disarms before sending so Drop cannot duplicate the attempt.
+    ///
+    /// A dispatched rollback sends host-wide `/cancel`, which may stop whatever
+    /// session is running for this target — including one started by an outside
+    /// caller. If an older local generation was still registered when a fresh
+    /// launch was confirmed and then failed, its later teardown would otherwise
+    /// send a second, separate host-wide stop to a successor. Retire that prior
+    /// generation with `SessionOwner::supersede` whenever a rollback is actually
+    /// dispatched (for both `Ok` and `Err` cancel outcomes, and on the `Drop`
+    /// fallback), so the old handle fails `is_current` and skips its cancel. Gated
+    /// or disarmed guards do not dispatch and therefore leave any incumbent
+    /// owner untouched.
     fn rollback_now(&mut self) -> Option<crate::Result<()>> {
         if !self.should_cancel() {
             return None;
         }
         self.armed = false;
-        Some(self.client.cancel_startup_with_timeout(CANCEL_TIMEOUT))
+        let outcome = self.client.cancel_startup_with_timeout(CANCEL_TIMEOUT);
+        // The request was (or may have been) sent, so its outcome is unknown;
+        // retire any pre-existing local owner generation either way. Doing it
+        // after the send keeps the lease/owner state unchanged when the guard is
+        // gated or disarmed and no rollback is dispatched.
+        let _ = SessionOwner::supersede(self.key);
+        Some(outcome)
     }
 }
 
@@ -457,8 +474,11 @@ fn with_startup_rollback_failed_context(
 }
 
 /// Explicitly run an armed startup rollback and decorate the original start
-/// error when the rollback cannot be confirmed. Incumbent-gated skips keep
-/// their existing disposition and are handled by the caller.
+/// error when the rollback cannot be confirmed. A dispatched rollback (either
+/// outcome) retires any pre-existing local owner generation so a prior
+/// generation's later teardown cannot send a separate host-wide stop to a
+/// successor. Incumbent-gated skips keep their existing disposition and are
+/// handled by the caller.
 fn finish_startup_rollback(
     startup_cancel: &mut StartupCancel<'_>,
     error: crate::Error,
@@ -773,8 +793,10 @@ impl SessionOwner {
     }
 
     /// Remove any current owner entry for `key` during a startup supersession
-    /// (without registering a replacement). The old handle then fails
-    /// `is_current` and its later teardown skips host-wide cancellation.
+    /// (without registering a replacement). Called when a startup rollback
+    /// `/cancel` is actually dispatched and on the incumbent-skip paths. The old
+    /// handle then fails `is_current` and its later teardown skips host-wide
+    /// cancellation.
     fn supersede(key: &StartupLeaseKey) -> Option<u64> {
         session_owners()
             .lock()
@@ -1641,6 +1663,11 @@ impl StreamSession {
     /// never waits for media capacity. Each event channel can back one started
     /// session for its lifetime; use a fresh [`event_channel`] for each session
     /// (early start failures before a session exists release the claim).
+    ///
+    /// A dispatched startup rollback `/cancel` (confirmed launch OR unconfirmed
+    /// launch with no incumbent) retires any pre-existing local owner generation
+    /// so that generation's later teardown cannot send a separate host-wide stop
+    /// to a successor started after the rollback.
     ///
     /// If `/launch` is unconfirmed while a local incumbent owner is registered,
     /// rollback `/cancel` is skipped to protect the incumbent (its owner entry is
@@ -3477,6 +3504,81 @@ mod tests {
             !guard.should_cancel(),
             "explicit rollback failure must not leave Drop armed for a duplicate attempt"
         );
+    }
+
+    #[test]
+    fn dispatched_startup_rollback_retires_prior_owner_generation() {
+        let key = lease_key("startup-rollback-retires-owner-id", "127.0.0.119", 0);
+        let identity =
+            crate::pairing::ClientIdentity::generate("starfire-rollback-retire-owner").unwrap();
+        let https =
+            crate::https::HttpsClient::new(&identity.cert_pem, &identity.key_pem, None).unwrap();
+        let client = crate::launch::PairedClient::new(
+            https,
+            &key.host,
+            key.https_port,
+            "rollback-retire-client",
+        );
+        // An older local generation is still registered when a fresh launch is
+        // confirmed and then fails before attachment. A confirmed rollback is
+        // not incumbent-gated, so it dispatches a host-wide /cancel even though
+        // the old generation is still current.
+        let incumbent = SessionOwner::register(key.clone());
+        assert!(incumbent.is_current());
+        let mut guard = StartupCancel::new(&client, &key, None);
+        guard.confirm_launch();
+        assert!(guard.should_cancel());
+        // Port 0 makes the cancel attempt fail before writing, but it still
+        // represents a dispatched (possibly sent) host-wide rollback.
+        let base = crate::Error::Protocol("rtsp handshake failed".into());
+        let _ = finish_startup_rollback(&mut guard, base);
+        assert!(
+            !incumbent.is_current(),
+            "a dispatched startup rollback must retire the prior local owner generation"
+        );
+        assert!(
+            SessionOwner::current_generation(&key).is_none(),
+            "the retired generation must leave no current owner for the target"
+        );
+        drop(incumbent);
+        assert!(SessionOwner::current_generation(&key).is_none());
+    }
+
+    #[test]
+    fn gated_or_disarmed_startup_rollback_leaves_incumbent_owner_current() {
+        let key = lease_key("startup-rollback-keeps-owner-id", "127.0.0.120", 0);
+        let identity =
+            crate::pairing::ClientIdentity::generate("starfire-rollback-keep-owner").unwrap();
+        let https =
+            crate::https::HttpsClient::new(&identity.cert_pem, &identity.key_pem, None).unwrap();
+        let client = crate::launch::PairedClient::new(
+            https,
+            &key.host,
+            key.https_port,
+            "rollback-keep-client",
+        );
+        // Unconfirmed launch with an incumbent owner: rollback is gated, so it
+        // must not dispatch and must leave the incumbent current.
+        let incumbent = SessionOwner::register(key.clone());
+        let mut gated = StartupCancel::new(&client, &key, Some(incumbent.generation));
+        assert!(!gated.should_cancel());
+        assert!(gated.rollback_now().is_none());
+        assert!(
+            incumbent.is_current(),
+            "a gated rollback that does not dispatch must leave the incumbent current"
+        );
+        // A definitively rejected launch disarms the guard; no rollback is
+        // dispatched and the incumbent stays current.
+        let mut rejected = StartupCancel::new(&client, &key, Some(incumbent.generation));
+        rejected.disarm();
+        assert!(rejected.rollback_now().is_none());
+        assert!(
+            incumbent.is_current(),
+            "a rejected launch must not retire an incumbent from another generation"
+        );
+        assert!(SessionOwner::current_generation(&key).is_some());
+        drop(incumbent);
+        assert!(SessionOwner::current_generation(&key).is_none());
     }
 
     #[test]
