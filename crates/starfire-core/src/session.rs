@@ -314,9 +314,10 @@ impl<'a> StartupCancel<'a> {
     /// send a second, separate host-wide stop to a successor. Retire that prior
     /// generation with `SessionOwner::supersede` whenever a rollback is actually
     /// dispatched (for both `Ok` and `Err` cancel outcomes, and on the `Drop`
-    /// fallback), so the old handle fails `is_current` and skips its cancel. Gated
-    /// or disarmed guards do not dispatch and therefore leave any incumbent
-    /// owner untouched.
+    /// fallback), so the old handle fails `is_current` and skips its cancel, and
+    /// mark the target reconciliation-required so a later start skips stale
+    /// cleanup against a possibly still-live incumbent. Gated or disarmed
+    /// guards do not dispatch and therefore leave any incumbent owner untouched.
     fn rollback_now(&mut self) -> Option<crate::Result<()>> {
         if !self.should_cancel() {
             return None;
@@ -343,8 +344,11 @@ impl Drop for StartupCancel<'_> {
 /// owner generation captured before waiting for the lease. If an owner existed
 /// before the wait or a prior start registered one while this start was queued,
 /// skip the stale cancel so this start cannot cancel an incumbent live session.
+/// Also skip while the target is reconciliation-required: a startup superseded
+/// the prior owner entry but the host session may still be live until a fresh
+/// session registers.
 fn startup_may_clear_stale_session(key: &StartupLeaseKey, owner_before_wait: Option<u64>) -> bool {
-    owner_before_wait.is_none() && SessionOwner::current_generation(key).is_none()
+    owner_before_wait.is_none() && SessionOwner::owner_state(key).is_none()
 }
 
 /// Stable marker embedded in managed [`StreamSession::start`] errors when
@@ -411,7 +415,9 @@ fn stale_cleanup_skipped_after_abandoned(
 /// Re-evaluate the stale-cleanup abandonment disposition on launch failure:
 /// an incumbent present at lease acquisition that disappears while the launch is
 /// in flight also means stale cleanup was skipped and the host may still be
-/// running an old session.
+/// running an old session. A reconciliation-required target also leaves
+/// `current_generation` empty, so its stale-cleanup skip carries the same
+/// reconciliation marker on failure.
 fn stale_cleanup_abandoned_on_failure(
     key: &StartupLeaseKey,
     stale_cleanup_skipped: bool,
@@ -747,6 +753,17 @@ pub fn is_startup_lease_cancelled(error: &crate::Error) -> bool {
     matches!(error, crate::Error::StartupCancelled(_))
 }
 
+/// Per-target local ownership state. `ReconciliationRequired` means a startup
+/// superseded the prior owner entry without registering a replacement (a
+/// dispatched rollback or an incumbent-gated skip), so the host session may
+/// still be live and stale cleanup must not blindly cancel it. A fresh
+/// registered owner is the reconciliation and clears the marker.
+#[derive(Clone, Copy)]
+enum OwnerState {
+    Active(u64),
+    ReconciliationRequired,
+}
+
 /// Latest successfully started session for one host cancellation target.
 /// Sunshine `/cancel` is host-wide (it terminates all stream sessions / the
 /// running app without reading `uniqueid`), so an old handle must not send
@@ -760,9 +777,10 @@ struct SessionOwner {
     generation: u64,
 }
 
-fn session_owners() -> &'static std::sync::Mutex<std::collections::HashMap<StartupLeaseKey, u64>> {
+fn session_owners(
+) -> &'static std::sync::Mutex<std::collections::HashMap<StartupLeaseKey, OwnerState>> {
     static OWNERS: std::sync::OnceLock<
-        std::sync::Mutex<std::collections::HashMap<StartupLeaseKey, u64>>,
+        std::sync::Mutex<std::collections::HashMap<StartupLeaseKey, OwnerState>>,
     > = std::sync::OnceLock::new();
     OWNERS.get_or_init(|| std::sync::Mutex::new(std::collections::HashMap::new()))
 }
@@ -772,19 +790,22 @@ impl SessionOwner {
         static NEXT_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
         let generation = NEXT_GENERATION.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let mut owners = session_owners().lock().unwrap_or_else(|e| e.into_inner());
-        owners.insert(key.clone(), generation);
+        // A fresh live session clears any outstanding reconciliation marker.
+        owners.insert(key.clone(), OwnerState::Active(generation));
         Self { key, generation }
     }
 
     fn is_current(&self) -> bool {
-        session_owners()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get(&self.key)
-            .is_some_and(|generation| *generation == self.generation)
+        matches!(
+            session_owners()
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .get(&self.key),
+            Some(OwnerState::Active(generation)) if *generation == self.generation
+        )
     }
 
-    fn current_generation(key: &StartupLeaseKey) -> Option<u64> {
+    fn owner_state(key: &StartupLeaseKey) -> Option<OwnerState> {
         session_owners()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
@@ -792,25 +813,36 @@ impl SessionOwner {
             .copied()
     }
 
+    fn current_generation(key: &StartupLeaseKey) -> Option<u64> {
+        match Self::owner_state(key) {
+            Some(OwnerState::Active(generation)) => Some(generation),
+            Some(OwnerState::ReconciliationRequired) | None => None,
+        }
+    }
+
     /// Remove any current owner entry for `key` during a startup supersession
-    /// (without registering a replacement). Called when a startup rollback
-    /// `/cancel` is actually dispatched and on the incumbent-skip paths. The old
-    /// handle then fails `is_current` and its later teardown skips host-wide
-    /// cancellation.
+    /// (without registering a replacement) and mark the target as
+    /// reconciliation-required. Called when a startup rollback `/cancel` is
+    /// actually dispatched and on the incumbent-skip paths. The old handle then
+    /// fails `is_current` and its later teardown skips host-wide cancellation,
+    /// and later starts skip stale cleanup until a fresh session registers.
     fn supersede(key: &StartupLeaseKey) -> Option<u64> {
-        session_owners()
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .remove(key)
+        let mut owners = session_owners().lock().unwrap_or_else(|e| e.into_inner());
+        let previous = match owners.remove(key) {
+            Some(OwnerState::Active(generation)) => Some(generation),
+            Some(OwnerState::ReconciliationRequired) | None => None,
+        };
+        owners.insert(key.clone(), OwnerState::ReconciliationRequired);
+        previous
     }
 
     /// Remove this owner only when it is still the latest generation.
     fn release_if_current(&self) -> bool {
         let mut owners = session_owners().lock().unwrap_or_else(|e| e.into_inner());
-        if owners
-            .get(&self.key)
-            .is_some_and(|generation| *generation == self.generation)
-        {
+        if matches!(
+            owners.get(&self.key),
+            Some(OwnerState::Active(generation)) if *generation == self.generation
+        ) {
             owners.remove(&self.key);
             true
         } else {
@@ -3545,6 +3577,116 @@ mod tests {
     }
 
     #[test]
+    fn supersede_marks_reconciliation_required_until_register() {
+        let key = lease_key("supersede-reconciliation-id", "127.0.0.121", 0);
+        assert!(startup_may_clear_stale_session(&key, None));
+        assert!(SessionOwner::current_generation(&key).is_none());
+
+        let incumbent = SessionOwner::register(key.clone());
+        assert_eq!(
+            SessionOwner::supersede(&key),
+            Some(incumbent.generation),
+            "supersede must return the removed active generation"
+        );
+        assert!(
+            SessionOwner::current_generation(&key).is_none(),
+            "reconciliation-required must not expose an active generation"
+        );
+        assert!(
+            !startup_may_clear_stale_session(&key, None),
+            "reconciliation-required must block stale cleanup even with no observed owner"
+        );
+
+        let owner = SessionOwner::register(key.clone());
+        assert_eq!(
+            SessionOwner::current_generation(&key),
+            Some(owner.generation)
+        );
+        assert!(
+            startup_may_clear_stale_session(&key, None),
+            "registering a fresh live owner clears reconciliation-required"
+        );
+        drop(owner);
+        assert!(SessionOwner::current_generation(&key).is_none());
+        assert!(
+            startup_may_clear_stale_session(&key, None),
+            "normal owner drop leaves no reconciliation marker"
+        );
+        assert!(
+            SessionOwner::supersede(&key).is_none(),
+            "supersede with no active owner returns None but still marks reconciliation"
+        );
+        assert!(
+            SessionOwner::current_generation(&key).is_none(),
+            "reconciliation-required is not an active generation"
+        );
+        assert!(!startup_may_clear_stale_session(&key, None));
+    }
+
+    #[test]
+    fn dropping_superseded_owner_does_not_clear_reconciliation_required() {
+        let key = lease_key("supersede-drop-owner-id", "127.0.0.122", 0);
+        let incumbent = SessionOwner::register(key.clone());
+        let _ = SessionOwner::supersede(&key);
+        assert!(
+            !startup_may_clear_stale_session(&key, None),
+            "supersede must mark reconciliation-required"
+        );
+        drop(incumbent);
+        assert!(
+            SessionOwner::current_generation(&key).is_none(),
+            "dropping the superseded owner must leave no active generation"
+        );
+        assert!(
+            !startup_may_clear_stale_session(&key, None),
+            "dropping the superseded old owner must not clear reconciliation-required"
+        );
+        assert_eq!(
+            SessionOwner::supersede(&key),
+            None,
+            "a repeated supersede finds no active owner to return"
+        );
+        assert!(!startup_may_clear_stale_session(&key, None));
+    }
+
+    #[test]
+    fn third_start_skips_stale_cleanup_after_supersede_and_marks_failure() {
+        let key = lease_key("supersede-third-start-id", "127.0.0.123", 0);
+        // Start A supersedes the incumbent owner state (for example a
+        // dispatched rollback or an incumbent-gated skip).
+        let incumbent = SessionOwner::register(key.clone());
+        let _ = SessionOwner::supersede(&key);
+        drop(incumbent);
+        // Start B arrives with no owner before its wait and no active current
+        // generation, yet must still skip stale cleanup.
+        let owner_before_wait = SessionOwner::current_generation(&key);
+        assert!(owner_before_wait.is_none());
+        let stale_cleanup_abandoned =
+            stale_cleanup_skipped_after_abandoned(&key, owner_before_wait);
+        assert!(!stale_cleanup_abandoned);
+        let stale_cleanup_skipped = !startup_may_clear_stale_session(&key, owner_before_wait);
+        assert!(
+            stale_cleanup_skipped,
+            "reconciliation-required must make the third start skip stale cleanup"
+        );
+        assert!(
+            stale_cleanup_abandoned_on_failure(
+                &key,
+                stale_cleanup_skipped,
+                stale_cleanup_abandoned,
+            ),
+            "a launch failure after a reconciliation-required skip must carry the reconciliation marker"
+        );
+        let marked = with_stale_cleanup_skipped_after_abandoned_context(crate::Error::Protocol(
+            "launch failed: status 400".into(),
+        ));
+        assert!(is_stale_cleanup_skipped_after_abandoned(&marked));
+        let text = marked.to_string();
+        assert!(text.contains(STALE_CLEANUP_SKIPPED_AFTER_ABANDONED_MARKER));
+        assert!(text.contains("/serverinfo") && text.contains("/resume"));
+    }
+
+    #[test]
     fn gated_or_disarmed_startup_rollback_leaves_incumbent_owner_current() {
         let key = lease_key("startup-rollback-keeps-owner-id", "127.0.0.120", 0);
         let identity =
@@ -3627,11 +3769,14 @@ mod tests {
     }
 
     fn owner_generation(key: &StartupLeaseKey) -> Option<u64> {
-        session_owners()
+        match session_owners()
             .lock()
             .unwrap_or_else(|e| e.into_inner())
             .get(key)
-            .copied()
+        {
+            Some(OwnerState::Active(generation)) => Some(*generation),
+            Some(OwnerState::ReconciliationRequired) | None => None,
+        }
     }
 
     fn session_for_shutdown_test() -> StreamSession {
