@@ -76,15 +76,20 @@ pub fn iter_nals(data: &[u8], codec: NalCodec) -> Vec<Nal<'_>> {
 /// `start_code_len` is 3 (`00 00 01`) or 4 (`00 00 00 01`).
 fn start_code_positions(data: &[u8]) -> Vec<(usize, usize)> {
     let mut out = Vec::new();
+    let mut last_pushed = None;
     let mut i = 0;
     while i + 3 <= data.len() {
         if data[i] == 0 && data[i + 1] == 0 && data[i + 2] == 1 {
-            // Prefer the 4-byte form if a leading zero precedes it.
-            if i > 0 && data[i - 1] == 0 && !out.iter().any(|&(p, _)| p == i - 1) {
-                out.push((i - 1, 4));
+            // Prefer the 4-byte form if a leading zero precedes it. Checking
+            // only the last position pushed (not the whole output) keeps this
+            // scan linear on attacker-controlled input.
+            let pos = if i > 0 && data[i - 1] == 0 && last_pushed != Some(i - 1) {
+                (i - 1, 4)
             } else {
-                out.push((i, 3));
-            }
+                (i, 3)
+            };
+            out.push(pos);
+            last_pushed = Some(pos.0);
             i += 3;
         } else {
             i += 1;
@@ -177,5 +182,39 @@ mod tests {
         assert!(iter_nals(&[], NalCodec::Hevc).is_empty());
         assert!(iter_nals(&[0, 0, 0], NalCodec::Hevc).is_empty());
         let _ = to_length_prefixed(&[0xff, 0xff, 0xff], NalCodec::H264);
+    }
+
+    #[test]
+    fn repeated_start_codes_are_found_once_each() {
+        // Three adjacent 4-byte start codes, one per NAL.
+        let repeated = [
+            0, 0, 0, 1, 0x40, 0x01, //
+            0, 0, 0, 1, 0x42, 0x01, //
+            0, 0, 0, 1, 0x44, 0x01,
+        ];
+        assert_eq!(
+            start_code_positions(&repeated),
+            vec![(0, 4), (6, 4), (12, 4)]
+        );
+        assert_eq!(iter_nals(&repeated, NalCodec::Hevc).len(), 3);
+
+        // Adjacent start codes with no payload between them: the empty NAL is
+        // skipped, and each start code is recorded once.
+        let adjacent = [0, 0, 0, 1, 0, 0, 0, 1, 0x65];
+        assert_eq!(start_code_positions(&adjacent), vec![(0, 4), (4, 4)]);
+        let nals = iter_nals(&adjacent, NalCodec::H264);
+        assert_eq!(nals.len(), 1);
+        assert_eq!(nals[0].bytes, &[0x65]);
+    }
+
+    #[test]
+    fn three_and_four_byte_start_codes_parse_to_the_same_nals() {
+        let three = [0, 0, 1, 0x67, 0x42, 0, 0, 1, 0x65, 0x88];
+        let four = [0, 0, 0, 1, 0x67, 0x42, 0, 0, 0, 1, 0x65, 0x88];
+        assert_eq!(
+            iter_nals(&three, NalCodec::H264),
+            iter_nals(&four, NalCodec::H264)
+        );
+        assert_eq!(iter_nals(&three, NalCodec::H264).len(), 2);
     }
 }

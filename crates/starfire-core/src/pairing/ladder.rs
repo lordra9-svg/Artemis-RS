@@ -517,27 +517,22 @@ mod tests {
             .to_string();
         println!("using appid={appid}");
 
-        let rikey = crate::hex::encode(&random_bytes::<16>().unwrap());
-        let launch_path = format!(
-            "/launch?uniqueid={uid}&appid={appid}&mode=1920x1080x60&additionalStates=1&sops=0\
-             &rikey={rikey}&rikeyid=12345&localAudioPlayMode=0&surroundAudioInfo=196610\
-             &remoteControllersBitmap=0&gcmap=0&hdrMode=0"
-        );
-        let launch = https
-            .get("127.0.0.1", 47984, &launch_path, Duration::from_secs(15))
-            .unwrap();
-        println!("===== LAUNCH ({}) =====", launch.status);
-        println!("{}", String::from_utf8_lossy(&launch.body));
+        let client = crate::launch::PairedClient::new(https, "127.0.0.1", 47984, &uid);
+        let session = match client.launch_attempt(&appid, &crate::launch::LaunchConfig::default()) {
+            Ok(session) => session,
+            Err(crate::launch::LaunchFailure::Rejected(err)) => {
+                panic!("launch rejected: {err}");
+            }
+            Err(crate::launch::LaunchFailure::Unconfirmed(err)) => {
+                let _cancel = LiveLaunchCancel::new(&client);
+                panic!("launch unconfirmed (cleanup armed): {err}");
+            }
+        };
+        println!("===== LAUNCH ok =====");
+        println!("session: {session:?}");
 
         // Tidy up so we don't leave a session running.
-        let cancel = https
-            .get(
-                "127.0.0.1",
-                47984,
-                &format!("/cancel?uniqueid={uid}"),
-                Duration::from_secs(5),
-            )
-            .map(|r| r.status);
+        let cancel = client.cancel_with_timeout(Duration::from_secs(5));
         println!("===== CANCEL = {cancel:?} =====");
     }
 
@@ -578,9 +573,16 @@ mod tests {
             .find(|a| a.title == "Desktop")
             .expect("Desktop app");
 
-        let session = client
-            .launch(&desktop.id, &LaunchConfig::default())
-            .expect("launch");
+        let session = match client.launch_attempt(&desktop.id, &LaunchConfig::default()) {
+            Ok(session) => session,
+            Err(crate::launch::LaunchFailure::Rejected(err)) => {
+                panic!("launch rejected: {err}");
+            }
+            Err(crate::launch::LaunchFailure::Unconfirmed(err)) => {
+                let _cancel = LiveLaunchCancel::new(&client);
+                panic!("launch unconfirmed (cleanup armed): {err}");
+            }
+        };
         println!("session: {session:?}");
         assert!(session.rtsp_url.starts_with("rtsp://"));
         assert!(session.game_session);
@@ -623,21 +625,65 @@ mod tests {
         PairedClient::new(https, &host, 47984, &uid)
     }
 
+    /// Best-effort host-session cancellation for direct live tests that launch
+    /// before driving RTSP directly. Unwinding before normal cleanup cancels the
+    /// launched session; normal cleanup calls `finish` once and disarms Drop.
+    struct LiveLaunchCancel<'a> {
+        client: &'a crate::launch::PairedClient,
+        armed: bool,
+    }
+
+    impl<'a> LiveLaunchCancel<'a> {
+        fn new(client: &'a crate::launch::PairedClient) -> Self {
+            Self {
+                client,
+                armed: true,
+            }
+        }
+
+        fn finish(mut self) {
+            self.armed = false;
+            let _ = self.client.cancel_with_timeout(Duration::from_secs(2));
+        }
+    }
+
+    impl Drop for LiveLaunchCancel<'_> {
+        fn drop(&mut self) {
+            if self.armed {
+                let _ = self.client.cancel_with_timeout(Duration::from_secs(2));
+            }
+        }
+    }
+
+    fn launch_with_cancel<'a>(
+        client: &'a crate::launch::PairedClient,
+        app_id: &str,
+    ) -> (crate::launch::Session, LiveLaunchCancel<'a>) {
+        use crate::launch::{LaunchConfig, LaunchFailure};
+        match client.launch_attempt(app_id, &LaunchConfig::default()) {
+            Ok(session) => (session, LiveLaunchCancel::new(client)),
+            Err(LaunchFailure::Rejected(err)) => {
+                panic!("launch rejected: {err}");
+            }
+            Err(LaunchFailure::Unconfirmed(err)) => {
+                let _guard = LiveLaunchCancel::new(client);
+                panic!("launch unconfirmed (cleanup armed): {err}");
+            }
+        }
+    }
+
     /// Live F5: pair, launch, then run the full RTSP handshake and assert the
     /// stream ports come back. Captures the DESCRIBE SDP fixture. Run with
     /// `-- --ignored live_rtsp_handshake --nocapture`.
     #[test]
     #[ignore = "requires a running Sunshine host + web API"]
     fn live_rtsp_handshake() {
-        use crate::launch::LaunchConfig;
         use crate::rtsp::RtspClient;
 
         let client = pair_and_finalize();
         let apps = client.applist().expect("applist");
         let desktop = apps.iter().find(|a| a.title == "Desktop").expect("Desktop");
-        let session = client
-            .launch(&desktop.id, &LaunchConfig::default())
-            .expect("launch");
+        let (session, cancel_guard) = launch_with_cancel(&client, &desktop.id);
         println!("rtsp url: {}", session.rtsp_url);
 
         let mut rtsp = RtspClient::new(&session.rtsp_url, Duration::from_secs(10)).expect("client");
@@ -664,7 +710,7 @@ mod tests {
         assert!(!rs.ping_payload.is_empty());
         assert!(rs.sdp.encryption_required());
 
-        client.cancel().ok();
+        cancel_guard.finish();
     }
 
     /// Hold a session open (pinging media ports) so the bound UDP ports can be
@@ -672,7 +718,6 @@ mod tests {
     #[test]
     #[ignore = "diagnostic: holds a live session ~25s"]
     fn live_hold_session() {
-        use crate::launch::LaunchConfig;
         use crate::rtsp::RtspClient;
         use std::net::UdpSocket;
         use std::time::Instant;
@@ -680,9 +725,7 @@ mod tests {
         let client = pair_and_finalize();
         let apps = client.applist().expect("applist");
         let desktop = apps.iter().find(|a| a.title == "Desktop").expect("Desktop");
-        let session = client
-            .launch(&desktop.id, &LaunchConfig::default())
-            .expect("launch");
+        let (session, cancel_guard) = launch_with_cancel(&client, &desktop.id);
         let mut rtsp = RtspClient::new(&session.rtsp_url, Duration::from_secs(10)).expect("client");
         let rs = rtsp
             .handshake(&crate::rtsp::AnnounceConfig::default())
@@ -713,7 +756,7 @@ mod tests {
             }
             std::thread::sleep(Duration::from_millis(500));
         }
-        client.cancel().ok();
+        cancel_guard.finish();
     }
 
     /// F6+F7 full data plane: pair → launch → RTSP handshake (arms the session)
@@ -725,7 +768,6 @@ mod tests {
     #[ignore = "requires a running Sunshine host reachable by LAN IP"]
     fn live_explore_video() {
         use crate::control::ControlChannel;
-        use crate::launch::LaunchConfig;
         use crate::rtsp::RtspClient;
         use std::net::UdpSocket;
         use std::time::Instant;
@@ -734,9 +776,7 @@ mod tests {
         let client = pair_and_finalize();
         let apps = client.applist().expect("applist");
         let desktop = apps.iter().find(|a| a.title == "Desktop").expect("Desktop");
-        let session = client
-            .launch(&desktop.id, &LaunchConfig::default())
-            .expect("launch");
+        let (session, cancel_guard) = launch_with_cancel(&client, &desktop.id);
         let mut rtsp = RtspClient::new(&session.rtsp_url, Duration::from_secs(10)).expect("client");
         let rs = rtsp
             .handshake(&crate::rtsp::AnnounceConfig::default())
@@ -824,7 +864,7 @@ mod tests {
             println!("wrote {} bytes of video fixture to {path}", f.len());
         }
         println!("received {got} video packet(s), {bytes} bytes; hevc_seen={hevc}");
-        client.cancel().ok();
+        cancel_guard.finish();
         assert!(got > 0, "expected video RTP from the host");
     }
 
@@ -835,7 +875,6 @@ mod tests {
     #[ignore = "requires a running Sunshine host + web API"]
     fn live_explore_control() {
         use crate::control::{ControlChannel, ControlEvent};
-        use crate::launch::LaunchConfig;
         use crate::rtsp::RtspClient;
         use std::net::UdpSocket;
         use std::time::Instant;
@@ -843,9 +882,7 @@ mod tests {
         let client = pair_and_finalize();
         let apps = client.applist().expect("applist");
         let desktop = apps.iter().find(|a| a.title == "Desktop").expect("Desktop");
-        let session = client
-            .launch(&desktop.id, &LaunchConfig::default())
-            .expect("launch");
+        let (session, cancel_guard) = launch_with_cancel(&client, &desktop.id);
         let mut rtsp = RtspClient::new(&session.rtsp_url, Duration::from_secs(10)).expect("client");
         let rs = rtsp
             .handshake(&crate::rtsp::AnnounceConfig::default())
@@ -908,7 +945,7 @@ mod tests {
             }
         }
         println!("received {count} control message(s)");
-        client.cancel().ok();
+        cancel_guard.finish();
     }
 
     /// Live F10: bring up a session and send a burst of relative mouse moves;
@@ -921,7 +958,7 @@ mod tests {
         use crate::input;
         use crate::launch::LaunchConfig;
         use crate::rtsp::AnnounceConfig;
-        use crate::session::StreamSession;
+        use crate::session::{event_channel, StreamSession};
         use std::time::Instant;
 
         let host = test_host();
@@ -930,7 +967,7 @@ mod tests {
         let desktop = apps.iter().find(|a| a.title == "Desktop").expect("Desktop");
         // Media datagrams are not needed here; keep the receiver alive so the
         // session's receive threads keep the return path pinged.
-        let (events_tx, _events_rx) = std::sync::mpsc::channel();
+        let (events_tx, _events_rx) = event_channel();
         let sess = StreamSession::start(
             client,
             &host,
@@ -974,16 +1011,18 @@ mod tests {
     #[test]
     #[ignore = "requires a running Sunshine host"]
     fn live_explore_announce() {
-        use crate::launch::LaunchConfig;
         use crate::rtsp::{AnnounceConfig, RtspClient};
 
         let client = pair_and_finalize();
         let apps = client.applist().expect("applist");
         let desktop = apps.iter().find(|a| a.title == "Desktop").expect("Desktop");
-        let session = client
-            .launch(&desktop.id, &LaunchConfig::default())
-            .expect("launch");
+        let (session, cancel_guard) = launch_with_cancel(&client, &desktop.id);
 
+        // The 10 s timeout is one cumulative budget for all seven OPTIONS..PLAY
+        // exchanges, not a per-request allowance. `cancel_guard` performs
+        // best-effort host-session cancel if this direct test path unwinds
+        // before normal cleanup (managed StreamSession performs the equivalent
+        // rollback).
         let mut rtsp = RtspClient::new(&session.rtsp_url, Duration::from_secs(10)).expect("client");
         // handshake() runs OPTIONS/DESCRIBE/SETUP×3/ANNOUNCE/PLAY; ANNOUNCE 200 is
         // required for the host to arm — a missing mandatory SDP attr is a 400.
@@ -991,6 +1030,6 @@ mod tests {
             .handshake(&AnnounceConfig::default())
             .expect("handshake (ANNOUNCE must be 200)");
         println!("ARMED: session={} ports={:?}", rs.session_id, rs.ports);
-        client.cancel().ok();
+        cancel_guard.finish();
     }
 }

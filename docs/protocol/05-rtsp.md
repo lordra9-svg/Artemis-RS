@@ -57,6 +57,68 @@ The header is the hex of the host's random ping bytes, but Starfire sends the
 legacy literal `"PING"` to the media ports (it advertises `featureFlags:0`, so
 the host accepts it). Details in [06-control-enet.md].
 
+## Startup handshake budget and confirmed-launch rollback
+
+While startup holds the per-cancellation-target startup lease
+([04-applist-and-launch.md](04-applist-and-launch.md)), the RTSP handshake is
+bounded by **one shared 10 s deadline across all seven exchanges**, not a 10 s
+allowance per request (`STARTUP_RTSP_TIMEOUT`, enforced by
+`RtspClient::handshake` / `DeadlineStream`). Connect, request write, and the
+response reads for every request spend from that same deadline. Managed
+`StreamSession` startup resolves RTSP connections and post-handshake endpoints
+through the isolated bounded startup-attachment resolver admission pool, while
+managed pre-launch stale cancel and `/launch` use a separate bounded
+startup-pre-launch pool; stalled pre-launch lookups for other targets, shared
+discovery/probe lookups, or standalone public `RtspClient` lookups cannot
+consume attachment capacity and fail a healthy confirmed launch's attachment.
+Public standalone `RtspClient::new` uses its own isolated bounded direct-RTSP
+resolver pool. If managed startup attachment fails specifically because the
+startup-attachment resolver pool was exhausted by other lookups, startup skips
+host-wide rollback of the confirmed launch and returns a reconciliation-marked
+error instead of cancelling healthy host state.
+
+- **Why shared:** a host that slows each valid reply but stays under the old
+  per-request 10 s timeout could otherwise stretch OPTIONS..PLAY to ~70 s while
+  holding the startup lease and blocking same-key admission. The shared budget
+  bounds that phase and is included in the startup lease hold bound that sizes
+  `STARTUP_LEASE_WAIT_TIMEOUT` (65 s, above the 59 s worst-case holder path; see
+  [04-applist-and-launch.md](04-applist-and-launch.md)).
+- **Deliberate tradeoff / residual cliff:** if the seven exchanges are each
+  individually valid but their combined time exceeds 10 s, the handshake fails
+  even though no request was malformed or hung. Because `/launch` already
+  succeeded and confirmed a host session, startup cleanup then sends the
+  best-effort host-wide `/cancel` (across any paired identity at the same host
+  + HTTPS port), rolling back that confirmed launch — except when attachment
+  fails specifically due to startup-attachment resolver admission contention
+  (slot-wait deadline exhaustion; target lookup/connect timeouts after slot
+  grant remain ordinary failures and keep rollback), where rollback is skipped
+  and the caller must reconcile host state.
+  There is no way to remove this cliff while keeping all three guarantees:
+  (a) bounded startup admission, (b) a bounded handshake while the lease is
+  held, and (c) no orphaned host session after a confirmed launch. Skipping
+  cleanup would leave the host session running; per-request or unbounded
+  deadlines restore the ~70 s lease hold; the protocol supplies neither a
+  host response-time bound nor a session-scoped cancel token that could make
+  rollback conditional or harmless. The shared 10 s budget and confirmed-launch
+  cleanup are therefore kept intentionally. Any future budget change must keep
+  the startup lease hold bound below `STARTUP_LEASE_WAIT_TIMEOUT` and update
+  both protocol notes.
+- **Direct `RtspClient` callers:** `RtspClient::new(..., timeout)` sets one
+  cumulative budget for `handshake` across all seven `OPTIONS..PLAY` exchanges,
+  not a per-request timeout (`request`/`announce` use the same value as a
+  standalone request deadline). A direct caller that calls `handshake` after
+  `/launch` must size `timeout` for the full handshake and, on handshake
+  error, arrange host-session cancel/recovery itself: `/launch` may already
+  have created/armed a host session, and a direct `RtspClient` has no automatic
+  rollback. The managed `StreamSession` path performs the confirmed-launch
+  cleanup described above; if an unconfirmed launch skips rollback because an
+  incumbent local owner is registered, `StreamSession::start` supersedes the
+  incumbent owner entry and returns an error marked for
+  `session::is_unconfirmed_launch_rollback_skipped` so callers know to reconcile
+  host state; a failed managed rollback `/cancel` is likewise
+  marked for `session::is_startup_rollback_failed` because the host session may
+  still be running.
+
 ## Goal
 
 Negotiate the concrete media + control streams: their formats, FEC parameters,
