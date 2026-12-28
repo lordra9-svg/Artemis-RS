@@ -3603,7 +3603,7 @@ mod tests {
             Some(owner.generation)
         );
         assert!(
-            startup_may_clear_stale_session(&key, None),
+            matches!(SessionOwner::owner_state(&key), Some(OwnerState::Active(generation)) if generation == owner.generation),
             "registering a fresh live owner clears reconciliation-required"
         );
         drop(owner);
